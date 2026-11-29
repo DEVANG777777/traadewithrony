@@ -1,0 +1,75 @@
+"""Unified market data engine switching cleanly between SmartAPI Live and 1s Simulation."""
+
+from __future__ import annotations
+
+import threading
+from typing import Dict, Tuple
+
+from app.config import has_smartapi_credentials
+from app.market_simulator import MarketSimulator
+from app.smartapi_client import SmartAPILiveClient
+
+
+class MarketEngine:
+    """Facade managing active market source (Live SmartAPI or 1s Simulator)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.simulator = MarketSimulator()
+        self.live_client = SmartAPILiveClient()
+        self.active_mode = "simulation"
+        self.status_message = "Running in 1s Live Simulation Mode (add Angel One SmartAPI keys anytime)"
+        self.initialize_mode()
+
+    def initialize_mode(self) -> Tuple[str, str]:
+        with self._lock:
+            if has_smartapi_credentials():
+                ok, msg = self.live_client.start()
+                if ok:
+                    self.active_mode = "live"
+                    self.status_message = msg
+                    return self.active_mode, self.status_message
+                self.active_mode = "simulation"
+                self.status_message = f"Fallback to 1s Simulation ({msg})"
+                return self.active_mode, self.status_message
+            self.live_client.stop()
+            self.active_mode = "simulation"
+            self.status_message = "Running in 1s Live Simulation Mode (add Angel One SmartAPI keys anytime)"
+            return self.active_mode, self.status_message
+
+    def tick(self) -> None:
+        if self.active_mode == "simulation":
+            self.simulator.tick()
+
+    def get_snapshot(
+        self,
+        index_name: str = "Nifty",
+        symbol: str = "RELIANCE",
+        side: str = "gainer",
+        spot_tf: str = "5m",
+        opt_tf: str = "5m",
+        spot_candle_type: str = "candles",
+        opt_candle_type: str = "candles",
+        spot_indicators: list[str] | None = None,
+        opt_indicators: list[str] | None = None,
+    ) -> Dict:
+        kwargs = {
+            "index_name": index_name,
+            "symbol": symbol,
+            "side": side,
+            "spot_tf": spot_tf,
+            "opt_tf": opt_tf,
+            "spot_candle_type": spot_candle_type,
+            "opt_candle_type": opt_candle_type,
+            "spot_indicators": spot_indicators,
+            "opt_indicators": opt_indicators,
+        }
+        if self.active_mode == "live" and self.live_client.connected:
+            snap = self.live_client.get_snapshot(**kwargs)
+        else:
+            snap = self.simulator.get_snapshot(**kwargs)
+        snap["status_message"] = self.status_message
+        return snap
+
+
+engine = MarketEngine()

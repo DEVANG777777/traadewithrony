@@ -1,0 +1,285 @@
+"""FastAPI server providing static UI, REST settings/snapshot, and 1-second WebSocket stream."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import secrets
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Dict
+
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.websockets import WebSocketState
+
+from app.config import BASE_DIR, get_settings, save_settings_to_env
+from app.engine import engine
+
+STATIC_DIR = BASE_DIR / "static"
+security = HTTPBasic(auto_error=False)
+
+
+def _check_basic_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -> None:
+    cfg = get_settings()
+    u = cfg.get("APP_AUTH_USER", "")
+    p = cfg.get("APP_AUTH_PASS", "")
+    if not u or not p:
+        return
+    if not credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    ok_u = secrets.compare_digest(credentials.username.encode("utf-8"), u.encode("utf-8"))
+    ok_p = secrets.compare_digest(credentials.password.encode("utf-8"), p.encode("utf-8"))
+    if not (ok_u and ok_p):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
+
+def _verify_ws_auth(ws: WebSocket) -> bool:
+    cfg = get_settings()
+    u = cfg.get("APP_AUTH_USER", "")
+    p = cfg.get("APP_AUTH_PASS", "")
+    if not u or not p:
+        return True
+    auth = ws.headers.get("authorization", "")
+    if not auth.lower().startswith("basic "):
+        return False
+    try:
+        decoded = base64.b64decode(auth.split(" ", 1)[1]).decode("utf-8")
+        user, pwd = decoded.split(":", 1)
+        return secrets.compare_digest(user, u) and secrets.compare_digest(pwd, p)
+    except Exception:
+        return False
+
+
+async def _market_ticker_loop() -> None:
+    """Tick the market engine every 1.0 second cleanly."""
+    while True:
+        try:
+            engine.tick()
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(_market_ticker_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        engine.live_client.stop()
+
+
+app = FastAPI(title="TradeWithRony - Angel One SmartAPI Terminal", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+class SettingsPayload(BaseModel):
+    APP_MODE: str = "auto"
+    ANGEL_API_KEY: str = ""
+    ANGEL_CLIENT_CODE: str = ""
+    ANGEL_PIN: str = ""
+    ANGEL_TOTP_SECRET: str = ""
+
+
+@app.get("/", dependencies=[Depends(_check_basic_auth)])
+async def serve_index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon() -> Response:
+    return Response(status_code=204)
+
+
+@app.get("/api/health")
+async def health() -> Dict:
+    return {
+        "ok": True,
+        "mode": engine.active_mode,
+        "status_message": engine.status_message,
+    }
+
+
+@app.get("/api/snapshot", dependencies=[Depends(_check_basic_auth)])
+async def get_snapshot(
+    index: str = "Nifty 50",
+    symbol: str = "RELIANCE",
+    side: str = "gainer",
+    spot_tf: str = "5m",
+    opt_tf: str = "5m",
+    spot_ct: str = "candles",
+    opt_ct: str = "candles",
+    spot_ind: str = "ema9,volume,rsi14",
+    opt_ind: str = "volume",
+) -> Dict:
+    return await asyncio.to_thread(
+        engine.get_snapshot,
+        index_name=index,
+        symbol=symbol,
+        side=side,
+        spot_tf=spot_tf,
+        opt_tf=opt_tf,
+        spot_candle_type=spot_ct,
+        opt_candle_type=opt_ct,
+        spot_indicators=[x.strip() for x in spot_ind.split(",") if x.strip()],
+        opt_indicators=[x.strip() for x in opt_ind.split(",") if x.strip()],
+    )
+
+
+@app.get("/api/settings", dependencies=[Depends(_check_basic_auth)])
+async def read_settings() -> Dict:
+    cfg = get_settings()
+    return {
+        "APP_MODE": cfg["APP_MODE"],
+        "ANGEL_API_KEY": ("***" + cfg["ANGEL_API_KEY"][-4:]) if len(cfg["ANGEL_API_KEY"]) > 4 else cfg["ANGEL_API_KEY"],
+        "ANGEL_CLIENT_CODE": cfg["ANGEL_CLIENT_CODE"],
+        "HAS_PIN": bool(cfg["ANGEL_PIN"]),
+        "HAS_TOTP": bool(cfg["ANGEL_TOTP_SECRET"]),
+        "active_mode": engine.active_mode,
+        "status_message": engine.status_message,
+    }
+
+
+@app.post("/api/settings", dependencies=[Depends(_check_basic_auth)])
+async def update_settings(payload: SettingsPayload) -> Dict:
+    updates: Dict[str, str] = {"APP_MODE": payload.APP_MODE}
+    if payload.ANGEL_API_KEY and not payload.ANGEL_API_KEY.startswith("***"):
+        updates["ANGEL_API_KEY"] = payload.ANGEL_API_KEY
+    if payload.ANGEL_CLIENT_CODE:
+        updates["ANGEL_CLIENT_CODE"] = payload.ANGEL_CLIENT_CODE
+    if payload.ANGEL_PIN:
+        updates["ANGEL_PIN"] = payload.ANGEL_PIN
+    if payload.ANGEL_TOTP_SECRET:
+        updates["ANGEL_TOTP_SECRET"] = payload.ANGEL_TOTP_SECRET
+
+    save_settings_to_env(updates)
+    mode, msg = engine.initialize_mode()
+    return {"ok": True, "active_mode": mode, "status_message": msg}
+
+
+def _trim_chart_delta(chart_dict: Dict) -> Dict:
+    """Keep only trailing 3 bars for lightweight 1s WebSocket ticks when full history was already sent."""
+    out: Dict = {"is_delta": True, "latest": chart_dict.get("latest", {})}
+    for k in (
+        "candles", "volume", "ema9", "ema20", "ema50",
+        "vwap", "supertrend", "bb_upper", "bb_mid", "bb_lower", "rsi14",
+    ):
+        arr = chart_dict.get(k) or []
+        out[k] = arr[-3:] if len(arr) > 3 else arr
+    return out
+
+
+@app.websocket("/ws/live")
+async def websocket_live(ws: WebSocket) -> None:
+    if not _verify_ws_auth(ws):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    state: Dict = {
+        "index": "Nifty 50",
+        "symbol": "",
+        "side": "gainer",
+        "spot_tf": "5m",
+        "opt_tf": "5m",
+        "spot_candle_type": "candles",
+        "opt_candle_type": "candles",
+        "spot_indicators": ["ema9", "volume", "rsi14"],
+        "opt_indicators": ["volume"],
+        "req_seq": 0,
+    }
+    sent_keys = {"spot": "", "opt": ""}
+    send_lock = asyncio.Lock()
+
+    def _build_snap(allow_delta: bool = True) -> Dict:
+        snap = engine.get_snapshot(
+            index_name=state["index"],
+            symbol=state["symbol"],
+            side=state["side"],
+            spot_tf=state["spot_tf"],
+            opt_tf=state["opt_tf"],
+            spot_candle_type=state["spot_candle_type"],
+            opt_candle_type=state["opt_candle_type"],
+            spot_indicators=state["spot_indicators"],
+            opt_indicators=state["opt_indicators"],
+        )
+        sp = snap.get("stock_spot")
+        if sp and sp.get("chart"):
+            s_key = f"{snap.get('mode')}|{sp['symbol']}|{sp['timeframe']}|{sp['candle_type']}|{','.join(state['spot_indicators'])}"
+            if allow_delta and sent_keys["spot"] == s_key:
+                sp["chart"] = _trim_chart_delta(sp["chart"])
+            else:
+                sent_keys["spot"] = s_key
+
+        op = snap.get("stock_atm_option")
+        if op and op.get("chart"):
+            o_key = f"{snap.get('mode')}|{op['symbol']}|{op['option_type']}|{op['timeframe']}|{op['candle_type']}|{','.join(state['opt_indicators'])}"
+            if allow_delta and sent_keys["opt"] == o_key:
+                op["chart"] = _trim_chart_delta(op["chart"])
+            else:
+                sent_keys["opt"] = o_key
+        return snap
+
+    async def _safe_send(allow_delta: bool = True) -> bool:
+        try:
+            async with send_lock:
+                if ws.client_state != WebSocketState.CONNECTED:
+                    return False
+                seq = int(state["req_seq"])
+                snap = await asyncio.to_thread(_build_snap, allow_delta)
+                snap["seq"] = seq
+                if ws.client_state != WebSocketState.CONNECTED:
+                    return False
+                await ws.send_json(snap)
+                return True
+        except (WebSocketDisconnect, RuntimeError):
+            return False
+
+    async def _receiver() -> None:
+        try:
+            while True:
+                msg = await ws.receive_json()
+                if isinstance(msg, dict):
+                    for k in ("index", "symbol", "side", "spot_tf", "opt_tf", "spot_candle_type", "opt_candle_type"):
+                        if k in msg:
+                            state[k] = str(msg[k])
+                    for k in ("spot_indicators", "opt_indicators"):
+                        if k in msg and isinstance(msg[k], list):
+                            state[k] = [str(x) for x in msg[k]]
+                    if "req_seq" in msg:
+                        try:
+                            state["req_seq"] = max(int(state["req_seq"]), int(msg["req_seq"]))
+                        except (TypeError, ValueError):
+                            pass
+                    if msg.get("force_full"):
+                        sent_keys["spot"] = ""
+                        sent_keys["opt"] = ""
+                    if not await _safe_send(True):
+                        break
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        except Exception:
+            pass
+
+    recv_task = asyncio.create_task(_receiver())
+    try:
+        while True:
+            if not await _safe_send(True):
+                break
+            await asyncio.sleep(1.0)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        recv_task.cancel()

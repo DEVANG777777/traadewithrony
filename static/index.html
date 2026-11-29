@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TradeWithRony — Angel One SmartAPI Live Terminal</title>
+  <link rel="stylesheet" href="/static/vendor/bootstrap.min.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=23" />
+  <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <div class="container-fluid terminal-shell px-2 py-2">
+    <!-- TOP HEADER BAR -->
+    <header class="top-header card d-flex flex-row flex-wrap align-items-center justify-content-between gap-2">
+      <div class="header-indices d-flex flex-wrap align-items-center" id="header-indices">
+        <div class="idx-item" id="hdr-0">
+          <span class="idx-name">NIFTY 50</span>
+          <span class="idx-ltp">--</span>
+          <span class="idx-chg">--</span>
+        </div>
+        <div class="hdr-divider"></div>
+        <div class="idx-item" id="hdr-1">
+          <span class="idx-name">BANK NIFTY</span>
+          <span class="idx-ltp">--</span>
+          <span class="idx-chg">--</span>
+        </div>
+        <div class="hdr-divider"></div>
+        <div class="idx-item" id="hdr-2">
+          <span class="idx-name">SENSEX</span>
+          <span class="idx-ltp">--</span>
+          <span class="idx-chg">--</span>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <span class="live-badge" id="live-badge" title="WebSocket 1s refresh status">
+          <span class="live-dot"></span>
+          <span id="mode-text">CONNECTING...</span>
+        </span>
+        <button class="btn-settings" id="btn-open-settings" type="button">Angel One API Setup</button>
+      </div>
+    </header>
+
+    <!-- MAIN WORKSPACE: BOOTSTRAP RESPONSIVE GRID (ALL SCREENS & ZOOM LEVELS) -->
+    <main class="row g-2 main-workspace-bs flex-grow-1">
+      <!-- LEFT SIDEBAR: TOP 10 GAINER / TOP 10 LOSER -->
+      <div class="col-12 col-xl-3 d-flex" id="sidebar-col">
+        <aside class="sidebar card w-100">
+          <div class="side-tabs">
+            <button class="side-tab tab-gainer active" id="tab-gainer" type="button">TOP 10 GAINER</button>
+            <button class="side-tab tab-loser" id="tab-loser" type="button">TOP 10 LOSER</button>
+          </div>
+          <div class="hover-hint-bar">
+            <span class="hover-dot"></span> Hover to open &bull; <span class="hint-star">&#9733;</span> 9:15 9EMA + High Vol
+          </div>
+          <div class="stock-table-head">
+            <span>#</span>
+            <span>Symbol</span>
+            <span class="text-right">LTP</span>
+            <span class="text-right">Chg (&#8377;)</span>
+            <span class="text-right" id="col-pct-label">%</span>
+          </div>
+          <div class="stock-list" id="stock-list" tabindex="0"></div>
+        </aside>
+      </div>
+
+      <!-- RIGHT WORKSPACE -->
+      <div class="col-12 col-xl-9 d-flex flex-column gap-2 right-area" id="right-col">
+        <!-- SEARCHABLE ALL-INDICES BAR (NO BUTTONS) -->
+        <div class="indices-bar d-flex flex-wrap align-items-center gap-2">
+          <span class="indices-label">Indices:</span>
+          <div class="index-search-wrap" id="index-search-wrap">
+            <span class="search-icon" aria-hidden="true">&#128269;</span>
+            <input
+              type="text"
+              id="index-search-input"
+              class="index-search-input"
+              placeholder="Search all 41 indices (Nifty, Bank, IT, Auto, Pharma, Defence, Midcap, All F&amp;O)..."
+              autocomplete="off"
+            />
+            <button type="button" id="index-clear-btn" class="index-clear-btn hidden" title="Clear search">&times;</button>
+            <button type="button" id="index-dropdown-btn" class="index-dropdown-btn" title="Browse all indices">&#9662;</button>
+            <div class="index-dropdown hidden" id="index-dropdown"></div>
+          </div>
+          <div class="active-index-chip" id="active-index-chip">
+            <span class="active-idx-label">Active:</span>
+            <strong id="active-index-name">Nifty 50</strong>
+            <span class="active-index-count" id="active-index-count"></span>
+          </div>
+        </div>
+
+        <!-- ENLARGED 2-COLUMN BOOTSTRAP CHARTS ROW -->
+        <div class="row g-2 charts-row-bs">
+          <!-- LEFT BIG CHART: STOCK SPOT PRICE -->
+          <div class="col-12 col-lg-6 d-flex">
+            <section class="card panel-card chart-panel-card w-100" id="spot-panel">
+            <div class="chart-header-bar">
+              <div class="chart-title-block">
+                <div class="panel-title">Stock Spot Price</div>
+                <div class="panel-sub" id="spot-subtitle">--</div>
+              </div>
+              <div class="chart-toolbar" data-chart="spot">
+                <select class="tv-select" id="spot-tf" title="Timeframe">
+                  <option value="1m">1m</option>
+                  <option value="3m">3m</option>
+                  <option value="5m" selected>5m</option>
+                  <option value="10m">10m</option>
+                  <option value="15m">15m</option>
+                  <option value="30m">30m</option>
+                  <option value="1H">1H</option>
+                  <option value="1D">1D</option>
+                </select>
+                <select class="tv-select" id="spot-ct" title="Candle Type">
+                  <option value="candles" selected>Candles</option>
+                  <option value="hollow">Hollow</option>
+                  <option value="heikin_ashi">Heikin Ashi</option>
+                  <option value="bars">Bars</option>
+                  <option value="line">Line</option>
+                  <option value="area">Area</option>
+                </select>
+                <div class="ind-dropdown-wrap">
+                  <button class="tv-btn" id="spot-ind-btn" type="button">fx Indicators &#9662;</button>
+                  <div class="ind-menu hidden" id="spot-ind-menu"></div>
+                </div>
+                <div class="ind-dropdown-wrap">
+                  <button class="tv-btn" id="spot-draw-btn" type="button" title="Chart Drawing Tools">&#9998; Draw &#9662;</button>
+                  <div class="ind-menu draw-menu hidden" id="spot-draw-menu"></div>
+                </div>
+                <button class="draw-mode-pill hidden" id="spot-draw-mode" type="button" title="Click or press Esc to cancel"></button>
+                <button class="tv-btn tv-btn-clear hidden" id="spot-draw-clear" type="button" title="Clear chart drawings"></button>
+                <button class="tv-btn tv-btn-hd" id="spot-expand-btn" type="button" title="Toggle Full HD Chart">&#x26F6; HD</button>
+                <label class="tv-chk-pill" id="only-charts-pill" title="Show Only Charts Full Screen">
+                  <input type="checkbox" id="chk-only-charts" />
+                  <span>Only Charts</span>
+                </label>
+              </div>
+            </div>
+            <div class="ohlc-hud" id="spot-ohlc"></div>
+            <div class="indicator-legend-row">
+              <div class="indicator-legend" id="spot-legend"></div>
+              <button type="button" class="strategy-pill unmatched hidden" id="spot-strategy-badge" title="9:15 First Candle 9EMA + Prev-Day High Volume Strategy"></button>
+            </div>
+            <div class="chart-stack-wrap">
+              <div class="chart-box price-box" id="spot-chart">
+                <button class="chart-latest-btn hidden" id="spot-latest-btn" type="button" title="Jump to latest candle">&#8634; Latest</button>
+              </div>
+              <div class="rsi-pane-wrap" id="spot-rsi-wrap">
+                <span class="rsi-badge" id="spot-rsi-badge">RSI(14): --</span>
+                <div class="chart-box rsi-box" id="spot-rsi-chart"></div>
+              </div>
+            </div>
+          </section>
+          </div>
+
+          <!-- RIGHT BIG CHART: DYNAMIC SINGLE ATM OPTION CHART (GAINER -> CALL, LOSER -> PUT) -->
+          <div class="col-12 col-lg-6 d-flex">
+            <section class="card panel-card chart-panel-card w-100" id="opt-panel">
+            <div class="chart-header-bar">
+              <div class="chart-title-block">
+                <div class="panel-title-row">
+                  <span class="panel-title" id="atm-opt-title">Stock ATM Call (CE)</span>
+                  <div class="rule-pills">
+                    <span class="rule-pill active-ce" id="pill-rule-ce">Gainer &rarr; Call</span>
+                    <span class="rule-pill" id="pill-rule-pe">Loser &rarr; Put</span>
+                  </div>
+                </div>
+                <div class="panel-sub" id="atm-opt-subtitle">--</div>
+              </div>
+              <div class="chart-toolbar" data-chart="opt">
+                <select class="tv-select" id="opt-tf" title="Timeframe">
+                  <option value="1m">1m</option>
+                  <option value="3m">3m</option>
+                  <option value="5m" selected>5m</option>
+                  <option value="10m">10m</option>
+                  <option value="15m">15m</option>
+                  <option value="30m">30m</option>
+                  <option value="1H">1H</option>
+                  <option value="1D">1D</option>
+                </select>
+                <select class="tv-select" id="opt-ct" title="Candle Type">
+                  <option value="candles" selected>Candles</option>
+                  <option value="hollow">Hollow</option>
+                  <option value="heikin_ashi">Heikin Ashi</option>
+                  <option value="bars">Bars</option>
+                  <option value="line">Line</option>
+                  <option value="area">Area</option>
+                </select>
+                <div class="ind-dropdown-wrap">
+                  <button class="tv-btn" id="opt-ind-btn" type="button">fx Indicators &#9662;</button>
+                  <div class="ind-menu hidden" id="opt-ind-menu"></div>
+                </div>
+                <div class="ind-dropdown-wrap">
+                  <button class="tv-btn" id="opt-draw-btn" type="button" title="Chart Drawing Tools">&#9998; Draw &#9662;</button>
+                  <div class="ind-menu draw-menu hidden" id="opt-draw-menu"></div>
+                </div>
+                <button class="draw-mode-pill hidden" id="opt-draw-mode" type="button" title="Click or press Esc to cancel"></button>
+                <button class="tv-btn tv-btn-clear hidden" id="opt-draw-clear" type="button" title="Clear chart drawings"></button>
+                <button class="tv-btn tv-btn-hd" id="opt-expand-btn" type="button" title="Toggle Full HD Chart">&#x26F6; HD</button>
+              </div>
+            </div>
+            <div class="ohlc-hud" id="opt-ohlc"></div>
+            <div class="indicator-legend" id="opt-legend"></div>
+            <div class="chart-stack-wrap">
+              <div class="chart-box price-box" id="atm-option-chart">
+                <button class="chart-latest-btn hidden" id="opt-latest-btn" type="button" title="Jump to latest candle">&#8634; Latest</button>
+              </div>
+              <div class="rsi-pane-wrap hidden" id="opt-rsi-wrap">
+                <span class="rsi-badge" id="opt-rsi-badge">RSI(14): --</span>
+                <div class="chart-box rsi-box" id="opt-rsi-chart"></div>
+              </div>
+            </div>
+          </section>
+          </div>
+        </div>
+
+        <!-- BOTTOM 2-COLUMN BOOTSTRAP OPTION CHAINS ROW -->
+        <div class="row g-2 option-chains-row-bs">
+          <!-- BOTTOM LEFT: STOCK OPTION CHAIN (Large Readable Typography + Bootstrap Table) -->
+          <div class="col-12 col-lg-6 d-flex">
+            <section class="card panel-card oc-card w-100">
+              <div class="panel-head-inline">
+                <div class="oc-title-group">
+                  <div class="panel-title">Stock Option Chain</div>
+                  <div class="panel-sub-muted" id="stock-oc-subtitle">--</div>
+                </div>
+                <div class="oi-unit-toggle" data-oi-toggle="1">
+                  <button type="button" class="oi-unit-btn active" data-unit="lakhs">OI: Lakhs</button>
+                  <button type="button" class="oi-unit-btn" data-unit="lots">Lots</button>
+                </div>
+              </div>
+              <div class="table-responsive oc-table-wrap">
+                <table class="table table-sm table-borderless align-middle mb-0 oc-table stock-simple-oc">
+                  <thead>
+                    <tr>
+                      <th>Type</th>
+                      <th class="text-right">Strike</th>
+                      <th class="text-right">LTP</th>
+                      <th class="text-right">OI</th>
+                    </tr>
+                  </thead>
+                  <tbody id="stock-oc-body"></tbody>
+                </table>
+              </div>
+              <div class="stock-oc-sum" id="stock-oc-sum">
+                3 OTM Price Sum: Call -- | Put -- &bull; OI Sum: Call -- | Put --
+              </div>
+            </section>
+          </div>
+
+          <!-- BOTTOM RIGHT: NIFTY OPTION CHAIN (Large Readable Typography + Bootstrap Table) -->
+          <div class="col-12 col-lg-6 d-flex">
+            <section class="card panel-card oc-card w-100">
+              <div class="panel-head-inline">
+                <div class="oc-title-group">
+                  <div class="panel-title">Nifty Option Chain</div>
+                  <div class="panel-sub-muted" id="nifty-oc-subtitle">--</div>
+                </div>
+                <div class="oi-unit-toggle" data-oi-toggle="1">
+                  <button type="button" class="oi-unit-btn active" data-unit="lakhs">OI: Lakhs</button>
+                  <button type="button" class="oi-unit-btn" data-unit="lots">Lots</button>
+                </div>
+              </div>
+              <div class="table-responsive oc-table-wrap">
+                <table class="table table-sm table-borderless align-middle mb-0 oc-table stock-simple-oc">
+                  <thead>
+                    <tr>
+                      <th>Type</th>
+                      <th class="text-right">Strike</th>
+                      <th class="text-right">LTP</th>
+                      <th class="text-right">OI</th>
+                    </tr>
+                  </thead>
+                  <tbody id="nifty-oc-body"></tbody>
+                </table>
+              </div>
+              <div class="stock-oc-sum" id="nifty-oc-sum">
+                3 OTM Price Sum: Call -- | Put -- &bull; OI Sum: Call -- | Put --
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- ANGEL ONE SMARTAPI SETTINGS MODAL -->
+  <div class="settings-modal-backdrop hidden" id="settings-modal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Angel One SmartAPI Setup</h3>
+        <button class="modal-close" id="btn-close-settings" type="button">&times;</button>
+      </div>
+      <p class="modal-desc">
+        તમારી Angel One SmartAPI વિગતો અહીં નાખશો એટલે એપ તરત જ <strong>Live WebSocket 2.0 (1s)</strong> મોડ પર ચાલુ થઈ જશે.
+        ખાલી રાખશો તો <strong>1s Simulation Mode</strong> ચાલુ રહેશે.
+      </p>
+      <form id="settings-form">
+        <div class="form-row">
+          <label for="inp-mode">App Mode</label>
+          <select id="inp-mode" name="APP_MODE">
+            <option value="auto">Auto (Live if Keys Set, else Simulation)</option>
+            <option value="simulation">Simulation Mode Only</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="inp-api-key">SmartAPI API Key</label>
+          <input id="inp-api-key" name="ANGEL_API_KEY" type="text" placeholder="Enter Angel One API Key" autocomplete="off" />
+        </div>
+        <div class="form-row">
+          <label for="inp-client-code">Angel One Client Code</label>
+          <input id="inp-client-code" name="ANGEL_CLIENT_CODE" type="text" placeholder="e.g. R123456" autocomplete="off" />
+        </div>
+        <div class="form-row">
+          <label for="inp-pin">Trading MPIN / Password</label>
+          <input id="inp-pin" name="ANGEL_PIN" type="password" placeholder="4-digit MPIN" autocomplete="off" />
+        </div>
+        <div class="form-row">
+          <label for="inp-totp">TOTP Secret Key</label>
+          <input id="inp-totp" name="ANGEL_TOTP_SECRET" type="password" placeholder="Base32 TOTP Secret from SmartAPI" autocomplete="off" />
+        </div>
+        <div class="settings-status" id="settings-status"></div>
+        <div class="modal-actions">
+          <button class="btn-secondary" id="btn-cancel-settings" type="button">Cancel</button>
+          <button class="btn-primary" type="submit">Save &amp; Connect</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/vendor/bootstrap.bundle.min.js"></script>
+  <script src="/static/drawings.js?v=2"></script>
+  <script src="/static/app.js?v=22"></script>
+</body>
+</html>
