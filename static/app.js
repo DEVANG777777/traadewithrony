@@ -179,6 +179,10 @@
             modePill: this.drawModePill,
             clearBtn: this.drawClearBtn,
             onBeforeMenuOpen: () => closeAllIndMenus(),
+            onSelect: (mgr) => {
+              if (spotCtrl?.drawMgr && spotCtrl.drawMgr !== mgr) spotCtrl.drawMgr.clearSelection();
+              if (optCtrl?.drawMgr && optCtrl.drawMgr !== mgr) optCtrl.drawMgr.clearSelection();
+            },
           })
         : null;
     }
@@ -1034,8 +1038,19 @@
 
     const badge = document.getElementById("live-badge");
     const modeText = document.getElementById("mode-text");
-    badge.classList.remove("disconnected");
-    modeText.textContent = `${snap.mode_label || "LIVE 1s"}`;
+    const isStale = Boolean(snap.stale_ws);
+    badge.classList.toggle("disconnected", isStale);
+    const tsSec = snap.timestamp ? new Date(Number(snap.timestamp) * 1000) : new Date();
+    const istClock = tsSec.toLocaleTimeString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    modeText.textContent = isStale
+      ? `${snap.status_message || "RECONNECTING..."} • ${istClock}`
+      : `${snap.mode_label || "LIVE 1s"} • ${istClock} IST`;
 
     // 1. Header Indices
     (snap.indices_header || []).forEach((item, idx) => {

@@ -101,6 +101,7 @@
       this.modePill = cfg.modePill;
       this.clearBtn = cfg.clearBtn;
       this.onBeforeMenuOpen = cfg.onBeforeMenuOpen || (() => {});
+      this.onSelect = cfg.onSelect || (() => {});
 
       this.store = new Map(); // chartKey -> Array<drawing>
       this.activeKey = "DEFAULT";
@@ -278,6 +279,13 @@
       }
       this._syncToolbarState();
       this.scheduleRedraw();
+    }
+
+    clearSelection() {
+      if (this.selectedId === null) return;
+      this.selectedId = null;
+      this._syncToolbarState();
+      this.redraw();
     }
 
     deleteSelected() {
@@ -584,6 +592,7 @@
           };
           this._getList(true).push(drawing);
           this.selectedId = drawing.id;
+          this.onSelect(this);
           this.setMode(null);
           this.redraw();
           return;
@@ -619,6 +628,7 @@
         const d = this._getList(false).find((item) => item.id === hit.id);
         if (!d) return;
         this.selectedId = d.id;
+        this.onSelect(this);
         this.dragState = {
           id: d.id,
           handle: hit.handle,
@@ -795,6 +805,7 @@
       };
       this._getList(true).push(drawing);
       this.selectedId = drawing.id;
+      this.onSelect(this);
       this.setMode(null);
       this.redraw();
     }

@@ -64,8 +64,10 @@ class MarketEngine:
             "spot_indicators": spot_indicators,
             "opt_indicators": opt_indicators,
         }
-        if self.active_mode == "live" and self.live_client.connected:
+        if self.active_mode == "live":
             snap = self.live_client.get_snapshot(**kwargs)
+            if not self.live_client._ws_open:
+                snap["stale_ws"] = True
         else:
             snap = self.simulator.get_snapshot(**kwargs)
         snap["status_message"] = self.status_message

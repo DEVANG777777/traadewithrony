@@ -217,7 +217,10 @@ async def websocket_live(ws: WebSocket) -> None:
         )
         sp = snap.get("stock_spot")
         if sp and sp.get("chart"):
-            s_key = f"{snap.get('mode')}|{sp['symbol']}|{sp['timeframe']}|{sp['candle_type']}|{','.join(state['spot_indicators'])}"
+            sp_c = sp["chart"].get("candles") or []
+            sp_head = int(sp_c[0]["time"]) if sp_c else 0
+            sp_hist = 1 if len(sp_c) > 5 else 0
+            s_key = f"{snap.get('mode')}|{sp['symbol']}|{sp['timeframe']}|{sp['candle_type']}|{','.join(state['spot_indicators'])}|{sp_head}|{sp_hist}"
             if allow_delta and sent_keys["spot"] == s_key:
                 sp["chart"] = _trim_chart_delta(sp["chart"])
             else:
@@ -225,7 +228,10 @@ async def websocket_live(ws: WebSocket) -> None:
 
         op = snap.get("stock_atm_option")
         if op and op.get("chart"):
-            o_key = f"{snap.get('mode')}|{op['symbol']}|{op['option_type']}|{op['timeframe']}|{op['candle_type']}|{','.join(state['opt_indicators'])}"
+            op_c = op["chart"].get("candles") or []
+            op_head = int(op_c[0]["time"]) if op_c else 0
+            op_hist = 1 if len(op_c) > 5 else 0
+            o_key = f"{snap.get('mode')}|{op['symbol']}|{op['option_type']}|{op['timeframe']}|{op['candle_type']}|{','.join(state['opt_indicators'])}|{op_head}|{op_hist}"
             if allow_delta and sent_keys["opt"] == o_key:
                 op["chart"] = _trim_chart_delta(op["chart"])
             else:
@@ -274,11 +280,14 @@ async def websocket_live(ws: WebSocket) -> None:
             pass
 
     recv_task = asyncio.create_task(_receiver())
+    loop = asyncio.get_running_loop()
     try:
         while True:
+            t0 = loop.time()
             if not await _safe_send(True):
                 break
-            await asyncio.sleep(1.0)
+            elapsed = loop.time() - t0
+            await asyncio.sleep(max(0.05, 1.0 - elapsed))
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:

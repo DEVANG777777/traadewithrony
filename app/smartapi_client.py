@@ -6,8 +6,9 @@ import json
 import logging
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 import pyotp
 import requests
@@ -39,6 +40,20 @@ def _is_nse_market_open(now_ist: datetime) -> bool:
     return now_ist.weekday() < 5 and (9, 15) <= (now_ist.hour, now_ist.minute) <= (15, 30)
 
 
+def _align_ist_bar_ts(ts_sec: float, tf: str) -> int:
+    """Align epoch timestamp to exact NSE IST candle buckets (09:15 IST anchor)."""
+    tf_norm = normalize_timeframe(tf)
+    step_sec = TIMEFRAME_CONFIG[tf_norm]["seconds"]
+    dt_ist = datetime.fromtimestamp(float(ts_sec), tz=IST)
+    if tf_norm == "1D":
+        return int(dt_ist.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    open_ts = int(dt_ist.replace(hour=9, minute=15, second=0, microsecond=0).timestamp())
+    elapsed = int(ts_sec) - open_ts
+    if elapsed >= 0:
+        return open_ts + (elapsed // step_sec) * step_sec
+    return (int(ts_sec) // step_sec) * step_sec
+
+
 class SmartAPILiveClient:
     """Connects to Angel One SmartAPI WebSocket 2.0 and maintains 1s-ready live market state."""
 
@@ -63,7 +78,7 @@ class SmartAPILiveClient:
 
         # Live tick state
         self.quotes: Dict[str, Dict] = {}
-        self.candles_cache: Dict[str, Tuple[float, List[Dict]]] = {}
+        self.candles_cache: Dict[str, Tuple[float, List[Dict], int]] = {}
         self._candle_fail_ts: Dict[str, float] = {}
         self._enriched_cache: Dict[Tuple, Dict] = {}
         self._strategy_cache: Dict[Tuple[str, str, str], Tuple[float, Dict]] = {}
@@ -72,6 +87,11 @@ class SmartAPILiveClient:
         self._subscribed_tokens: set[str] = set()
         self._seeded_nfo_tokens: set[str] = set()
         self._seeding_in_flight: set[str] = set()
+        self._ws_1m_bars: Dict[str, Deque[Dict]] = {}
+        self._rest_rate_lock = threading.Lock()
+        self._last_rest_ts: float = 0.0
+        self._rate_limit_until: float = 0.0
+        self._chart_priority_until: float = 0.0
         self._active_symbol: str = "RELIANCE"
         self._active_side: str = "gainer"
 
@@ -151,6 +171,7 @@ class SmartAPILiveClient:
         self._subscribed_tokens.clear()
         self._seeded_nfo_tokens.clear()
         self._seeding_in_flight.clear()
+        self._ws_1m_bars.clear()
 
     def _load_scrip_master(self) -> None:
         """Download and index NSE EQ and nearest-expiry NFO option contracts + strike ladders."""
@@ -226,10 +247,13 @@ class SmartAPILiveClient:
                 self.strikes_by_name[name] = sorted(strike_set)
 
     def _ingest_market_data_items(self, items: List[Dict]) -> None:
+        now = time.time()
         with self._lock:
             for item in items:
                 tok = str(item.get("symbolToken", ""))
                 ltp = float(item.get("ltp", 0) or 0)
+                if ltp <= 0:
+                    continue
                 close = float(item.get("close", ltp) or ltp)
                 net_chg = item.get("netChange")
                 pct_raw = item.get("percentChange")
@@ -242,6 +266,10 @@ class SmartAPILiveClient:
                     "pct": round(pct, 2),
                     "oi": int(item.get("opnInterest", 0) or 0),
                     "volume": int(item.get("tradeVolume", 0) or 0),
+                    "open_day": round(float(item.get("open", 0) or 0), 2),
+                    "high_day": round(float(item.get("high", 0) or 0), 2),
+                    "low_day": round(float(item.get("low", 0) or 0), 2),
+                    "ts": now,
                 }
 
     def _seed_initial_market_quotes(self) -> None:
@@ -297,6 +325,8 @@ class SmartAPILiveClient:
     def _on_ws_open(self, wsapp) -> None:
         logger.info("SmartAPI WebSocket opened")
         self._ws_open = True
+        self.connected = True
+        self.status_message = "Connected to Angel One SmartAPI"
         self._subscribe_core_streams()
 
     def _on_ws_error(self, wsapp, error) -> None:
@@ -307,11 +337,13 @@ class SmartAPILiveClient:
     def _on_ws_close(self, wsapp) -> None:
         logger.info("SmartAPI WebSocket closed")
         self._ws_open = False
-        self.connected = False
+        if not self._stop_event.is_set():
+            self.status_message = "Reconnecting Angel One Live..."
 
     def _subscribe_core_streams(self) -> None:
         if not self.sws:
             return
+        self._subscribed_tokens.clear()
         nse_tokens = [INDEX_TOKENS["NIFTY 50"]["token"], INDEX_TOKENS["BANK NIFTY"]["token"]] + list(self.eq_tokens.values())
         token_groups = [
             {"exchangeType": SmartWebSocketV2.NSE_CM, "tokens": nse_tokens},
@@ -376,14 +408,41 @@ class SmartAPILiveClient:
         if not tok:
             return
         ltp_raw = message.get("last_traded_price", 0)
-        ltp = round(float(ltp_raw) / 100.0, 2) if ltp_raw else 0.0
         close_raw = message.get("closed_price", 0)
-        close = round(float(close_raw) / 100.0, 2) if close_raw else self.quotes.get(tok, {}).get("close", ltp)
-        oi = int(message.get("open_interest", self.quotes.get(tok, {}).get("oi", 0)) or 0)
-        vol = int(message.get("volume_trade_for_the_day", self.quotes.get(tok, {}).get("volume", 0)) or 0)
+        open_day_raw = message.get("open_price_of_the_day", 0)
+        high_day_raw = message.get("high_price_of_the_day", 0)
+        low_day_raw = message.get("low_price_of_the_day", 0)
+        ex_ts_raw = message.get("exchange_timestamp", 0)
+
+        now = time.time()
+        tick_ts = now
+        if ex_ts_raw:
+            try:
+                cand_ts = float(ex_ts_raw) / 1000.0
+                if abs(now - cand_ts) < 12 * 3600:
+                    tick_ts = cand_ts
+            except (TypeError, ValueError):
+                pass
 
         with self._lock:
+            prev = self.quotes.get(tok, {})
+            ltp = round(float(ltp_raw) / 100.0, 2) if ltp_raw else float(prev.get("ltp", 0.0))
+            if ltp <= 0:
+                return
+            close = round(float(close_raw) / 100.0, 2) if close_raw else float(prev.get("close", ltp))
             prev_c = close or ltp or 1.0
+
+            prev_vol = int(prev.get("volume", 0) or 0)
+            vol_raw = message.get("volume_trade_for_the_day", None)
+            vol = int(vol_raw) if (vol_raw is not None and int(vol_raw or 0) >= prev_vol) else prev_vol
+
+            oi_raw = message.get("open_interest", None)
+            oi = int(oi_raw) if oi_raw is not None else int(prev.get("oi", 0) or 0)
+
+            open_d = round(float(open_day_raw) / 100.0, 2) if open_day_raw else float(prev.get("open_day", 0.0))
+            high_d = round(float(high_day_raw) / 100.0, 2) if high_day_raw else float(prev.get("high_day", 0.0))
+            low_d = round(float(low_day_raw) / 100.0, 2) if low_day_raw else float(prev.get("low_day", 0.0))
+
             self.quotes[tok] = {
                 "ltp": ltp,
                 "close": prev_c,
@@ -391,50 +450,115 @@ class SmartAPILiveClient:
                 "pct": round(((ltp - prev_c) / prev_c) * 100.0, 2),
                 "oi": oi,
                 "volume": vol,
+                "open_day": open_d,
+                "high_day": high_d,
+                "low_day": low_d,
+                "ts": tick_ts,
             }
 
-    def _fetch_candles_rest(self, exchange: str, token: str, tf: str) -> List[Dict]:
-        """Fetch historical 7-day candles from SmartAPI REST without holding self._lock."""
+            if _is_nse_market_open(datetime.fromtimestamp(tick_ts, tz=IST)):
+                t1 = _align_ist_bar_ts(tick_ts, "1m")
+                bars_q = self._ws_1m_bars.get(tok)
+                if bars_q is None:
+                    bars_q = deque(maxlen=90)
+                    self._ws_1m_bars[tok] = bars_q
+                if bars_q and bars_q[-1]["time"] == t1:
+                    b = bars_q[-1]
+                    b["high"] = max(b["high"], ltp)
+                    b["low"] = min(b["low"], ltp)
+                    b["close"] = ltp
+                    if vol >= b["base_vol"]:
+                        b["volume"] = vol - b["base_vol"]
+                    b["last_vol"] = vol
+                else:
+                    base_v = prev_vol if (prev_vol > 0 and vol >= prev_vol) else vol
+                    bars_q.append(
+                        {
+                            "time": t1,
+                            "open": ltp,
+                            "high": ltp,
+                            "low": ltp,
+                            "close": ltp,
+                            "base_vol": base_v,
+                            "last_vol": vol,
+                            "volume": max(0, vol - base_v),
+                        }
+                    )
+
+    def _fetch_candles_rest(self, exchange: str, token: str, tf: str, is_chart: bool = False) -> List[Dict]:
+        """Fetch historical 7-day candles from SmartAPI REST with global rate-limit protection."""
         if not self.smart_api or not token:
             return []
+        now = time.time()
+        if is_chart:
+            self._chart_priority_until = now + 2.5
+        elif now < self._rate_limit_until or now < self._chart_priority_until:
+            return []
+        if is_chart and now < self._rate_limit_until:
+            return []
+
         tf_cfg = TIMEFRAME_CONFIG[tf]
-        now_ist = datetime.now(IST)
         candles: List[Dict] = []
-        try:
-            from_ist = (now_ist - timedelta(days=tf_cfg["lookback_days"])).replace(
-                hour=9, minute=15, second=0, microsecond=0
-            )
-            params = {
-                "exchange": exchange,
-                "symboltoken": token,
-                "interval": tf_cfg["smartapi"],
-                "fromdate": from_ist.strftime("%Y-%m-%d %H:%M"),
-                "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
-            }
-            res = self.smart_api.getCandleData(params)
-            rows = (res or {}).get("data") or []
-            for r in rows[-2000:]:
-                dt = datetime.fromisoformat(r[0])
-                candles.append(
-                    {
-                        "time": int(dt.timestamp()),
-                        "open": float(r[1]),
-                        "high": float(r[2]),
-                        "low": float(r[3]),
-                        "close": float(r[4]),
-                        "volume": int(r[5]),
-                    }
+        with self._rest_rate_lock:
+            now_locked = time.time()
+            if not is_chart and (now_locked < self._rate_limit_until or now_locked < self._chart_priority_until):
+                return []
+            if is_chart and now_locked < self._rate_limit_until:
+                return []
+            wait_gap = 0.40 - (now_locked - self._last_rest_ts)
+            if wait_gap > 0:
+                time.sleep(wait_gap)
+            self._last_rest_ts = time.time()
+
+            now_ist = datetime.now(IST)
+            try:
+                from_ist = (now_ist - timedelta(days=tf_cfg["lookback_days"])).replace(
+                    hour=9, minute=15, second=0, microsecond=0
                 )
-        except Exception as exc:
-            logger.warning("getCandleData failed for %s:%s:%s: %s", exchange, token, tf, exc)
+                params = {
+                    "exchange": exchange,
+                    "symboltoken": token,
+                    "interval": tf_cfg["smartapi"],
+                    "fromdate": from_ist.strftime("%Y-%m-%d %H:%M"),
+                    "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
+                }
+                res = self.smart_api.getCandleData(params)
+                err_code = str((res or {}).get("errorcode", "") or "")
+                err_msg = str((res or {}).get("message", "") or "").lower()
+                if res and not res.get("status") and (err_code == "AB1021" or "too many" in err_msg or "access rate" in err_msg):
+                    self._rate_limit_until = time.time() + 4.0
+                    logger.warning("Rate limited on %s:%s:%s (%s), backing off 4s", exchange, token, tf, err_code or err_msg)
+                    return []
+                rows = (res or {}).get("data") or []
+                for r in rows[-2000:]:
+                    dt = datetime.fromisoformat(r[0])
+                    candles.append(
+                        {
+                            "time": int(dt.timestamp()),
+                            "open": float(r[1]),
+                            "high": float(r[2]),
+                            "low": float(r[3]),
+                            "close": float(r[4]),
+                            "volume": int(r[5]),
+                        }
+                    )
+            except Exception as exc:
+                msg_str = str(exc).lower()
+                if "access rate" in msg_str or "too many" in msg_str or "ab1021" in msg_str:
+                    self._rate_limit_until = time.time() + 4.0
+                logger.warning("getCandleData failed for %s:%s:%s: %s", exchange, token, tf, exc)
         return candles
 
     def _strategy_scanner_loop(self) -> None:
         """Background rate-limited scanner evaluating 09:15 9EMA + Vol strategy across Top 10 Gainers & Losers."""
         while not self._stop_event.is_set():
+            now = time.time()
+            if now < self._chart_priority_until or now < self._rate_limit_until:
+                self._stop_event.wait(0.8)
+                continue
+
             with self._lock:
                 targets = list(self._strategy_targets)
-            now = time.time()
             now_ist = datetime.now(IST)
             is_open = _is_nse_market_open(now_ist)
             # Once 09:15 bar has closed (after 09:22 IST) or off-market, 9:15 result stays valid longer
@@ -442,12 +566,13 @@ class SmartAPILiveClient:
             strat_ttl = 45.0 if early_open else 300.0
 
             next_item = None
-            for item in targets:
-                sym, tok, tf, row_side = item
-                hit = self._strategy_cache.get((sym, tf, row_side))
-                if not hit or (now - hit[0]) >= strat_ttl:
-                    next_item = item
-                    break
+            with self._lock:
+                for item in targets:
+                    sym, tok, tf, row_side = item
+                    hit = self._strategy_cache.get((sym, tf, row_side))
+                    if not hit or (now - hit[0]) >= strat_ttl:
+                        next_item = item
+                        break
 
             if not next_item:
                 self._stop_event.wait(0.8)
@@ -458,70 +583,164 @@ class SmartAPILiveClient:
             with self._lock:
                 cached = self.candles_cache.get(cache_key)
                 candles = list(cached[1]) if (cached and (now - cached[0]) < strat_ttl) else None
+                cur_day_vol = int(self.quotes.get(tok, {}).get("volume", 0) or 0)
 
             if candles is None:
-                candles = self._fetch_candles_rest("NSE", tok, tf)
+                candles = self._fetch_candles_rest("NSE", tok, tf, is_chart=False)
                 if candles:
                     with self._lock:
-                        self.candles_cache[cache_key] = (time.time(), candles)
-                self._stop_event.wait(0.42)
+                        self.candles_cache[cache_key] = (time.time(), candles, cur_day_vol)
+                self._stop_event.wait(0.9)
 
             if candles:
                 strat = evaluate_915_strategy(candles, row_side)
                 with self._lock:
                     self._strategy_cache[(sym, tf, row_side)] = (time.time(), strat)
-            else:
+            elif time.time() >= self._rate_limit_until and time.time() >= self._chart_priority_until:
                 with self._lock:
                     self._strategy_cache[(sym, tf, row_side)] = (time.time(), {"matched": False, "side": row_side})
 
     def _get_candles(self, exchange: str, token: str, timeframe: str, fallback_ltp: float) -> List[Dict]:
-        """Fetch historical 7-day candles for selected SmartAPI timeframe (1m..1D) and stitch live tick during market hours."""
+        """Fetch historical 7-day candles without holding _lock and stitch live 1s Angel One WS OHLCV."""
         tf = normalize_timeframe(timeframe)
-        tf_cfg = TIMEFRAME_CONFIG[tf]
         cache_key = f"{exchange}:{token}:{tf}"
         now = time.time()
         now_ist = datetime.now(IST)
-        cached = self.candles_cache.get(cache_key)
         is_open = _is_nse_market_open(now_ist)
-        ttl = (45.0 if tf in ("1m", "3m") else 90.0) if is_open else 300.0
+        ttl = (60.0 if tf in ("1m", "3m") else 120.0) if is_open else 300.0
+
+        need_fetch = False
         candles: List[Dict] = []
+        fetch_day_vol = 0
+        with self._lock:
+            cached = self.candles_cache.get(cache_key)
+            quote = dict(self.quotes.get(token, {})) if token else {}
+            ws_1m = [dict(b) for b in self._ws_1m_bars.get(token, ())] if token else []
+            if cached and (now - cached[0]) < ttl and len(cached[1]) > 1:
+                candles = [dict(c) for c in cached[1]]
+                fetch_day_vol = int(cached[2]) if len(cached) > 2 else 0
+            elif self.smart_api and token:
+                last_fail = self._candle_fail_ts.get(cache_key, 0.0)
+                if (now - last_fail) >= 5.0 and now >= self._rate_limit_until:
+                    need_fetch = True
+                elif cached:
+                    candles = [dict(c) for c in cached[1]]
+                    fetch_day_vol = int(cached[2]) if len(cached) > 2 else 0
 
-        if cached and (now - cached[0]) < ttl:
-            candles = list(cached[1])
-        elif self.smart_api and token:
-            last_fail = self._candle_fail_ts.get(cache_key, 0.0)
-            if (now - last_fail) >= 20.0:
-                candles = self._fetch_candles_rest(exchange, token, tf)
-                if candles:
-                    self.candles_cache[cache_key] = (now, candles)
+        if need_fetch:
+            fetched = self._fetch_candles_rest(exchange, token, tf, is_chart=True)
+            with self._lock:
+                quote = dict(self.quotes.get(token, {})) if token else quote
+                ws_1m = [dict(b) for b in self._ws_1m_bars.get(token, ())] if token else ws_1m
+                if fetched:
+                    fetch_ts = time.time()
+                    fetch_day_vol = int(quote.get("volume", 0) or 0)
+                    self.candles_cache[cache_key] = (fetch_ts, fetched, fetch_day_vol)
                     self._candle_fail_ts.pop(cache_key, None)
+                    candles = [dict(c) for c in fetched]
                 else:
-                    self._candle_fail_ts[cache_key] = now
+                    self._candle_fail_ts[cache_key] = time.time()
+                    cached = self.candles_cache.get(cache_key)
                     if cached:
-                        candles = list(cached[1])
-            elif cached:
-                candles = list(cached[1])
+                        candles = [dict(c) for c in cached[1]]
+                        fetch_day_vol = int(cached[2]) if len(cached) > 2 else 0
 
-        step_sec = tf_cfg["seconds"]
-        bar_t = int(now // step_sec) * step_sec
+        cur_ltp = float(quote.get("ltp") or fallback_ltp or 0.0)
         if not candles:
-            candles = [{"time": bar_t, "open": fallback_ltp, "high": fallback_ltp, "low": fallback_ltp, "close": fallback_ltp, "volume": 0}]
-        elif fallback_ltp > 0 and is_open:
-            last = dict(candles[-1])
-            if last["time"] == bar_t:
-                last["close"] = fallback_ltp
-                last["high"] = max(last["high"], fallback_ltp)
-                last["low"] = min(last["low"], fallback_ltp)
-                candles[-1] = last
-            elif bar_t > last["time"] and tf != "1D":
-                candles.append({
-                    "time": bar_t,
-                    "open": last["close"],
-                    "high": max(last["close"], fallback_ltp),
-                    "low": min(last["close"], fallback_ltp),
-                    "close": fallback_ltp,
-                    "volume": 0,
-                })
+            bar_t = _align_ist_bar_ts(now, tf)
+            o_val = (float(quote.get("open_day") or 0) if tf == "1D" else 0.0) or cur_ltp
+            h_val = (float(quote.get("high_day") or 0) if tf == "1D" else 0.0) or cur_ltp
+            l_val = (float(quote.get("low_day") or 0) if tf == "1D" else 0.0) or cur_ltp
+            v_val = int(quote.get("volume") or 0) if tf == "1D" else 0
+            candles = [{
+                "time": bar_t,
+                "open": o_val,
+                "high": max(o_val, h_val, cur_ltp),
+                "low": min(o_val, l_val, cur_ltp) if l_val > 0 else cur_ltp,
+                "close": cur_ltp,
+                "volume": v_val,
+            }]
+
+        if cur_ltp > 0 and is_open:
+            if tf == "1D":
+                day_t = _align_ist_bar_ts(now, "1D")
+                o_d = float(quote.get("open_day") or 0) or cur_ltp
+                h_d = max(float(quote.get("high_day") or 0), cur_ltp)
+                l_raw = float(quote.get("low_day") or 0)
+                l_d = min(l_raw, cur_ltp) if l_raw > 0 else cur_ltp
+                v_d = int(quote.get("volume") or 0)
+                if candles and candles[-1]["time"] == day_t:
+                    last = dict(candles[-1])
+                    last["high"] = max(float(last["high"]), h_d)
+                    last["low"] = min(float(last["low"]), l_d)
+                    last["close"] = cur_ltp
+                    last["volume"] = max(int(last.get("volume", 0)), v_d)
+                    candles[-1] = last
+                elif not candles or day_t > candles[-1]["time"]:
+                    candles.append({
+                        "time": day_t,
+                        "open": o_d,
+                        "high": h_d,
+                        "low": l_d,
+                        "close": cur_ltp,
+                        "volume": v_d,
+                    })
+            else:
+                agg: Dict[int, Dict] = {}
+                for mb in ws_1m:
+                    bt = _align_ist_bar_ts(mb["time"], tf)
+                    cur = agg.get(bt)
+                    if cur is None:
+                        agg[bt] = {
+                            "time": bt,
+                            "open": float(mb["open"]),
+                            "high": float(mb["high"]),
+                            "low": float(mb["low"]),
+                            "close": float(mb["close"]),
+                            "volume": int(mb.get("volume", 0)),
+                            "end_day_vol": int(mb.get("last_vol", 0)),
+                        }
+                    else:
+                        cur["high"] = max(cur["high"], float(mb["high"]))
+                        cur["low"] = min(cur["low"], float(mb["low"]))
+                        cur["close"] = float(mb["close"])
+                        cur["volume"] += int(mb.get("volume", 0))
+                        cur["end_day_vol"] = max(cur["end_day_vol"], int(mb.get("last_vol", 0)))
+
+                for bt in sorted(agg.keys()):
+                    wb = agg[bt]
+                    end_dv = wb.pop("end_day_vol", 0)
+                    if candles and bt < candles[-1]["time"]:
+                        continue
+                    if candles and bt == candles[-1]["time"]:
+                        last = dict(candles[-1])
+                        rest_v = int(last.get("volume", 0))
+                        delta_v = max(0, end_dv - fetch_day_vol) if fetch_day_vol > 0 and end_dv >= fetch_day_vol else 0
+                        last["high"] = max(float(last["high"]), wb["high"])
+                        last["low"] = min(float(last["low"]), wb["low"])
+                        last["close"] = wb["close"]
+                        last["volume"] = max(rest_v + delta_v, wb["volume"])
+                        candles[-1] = last
+                    else:
+                        candles.append(wb)
+
+                # Ensure latest live tick reflects even before first 1m WS bucket opens if pre-aggregated
+                bar_t = _align_ist_bar_ts(now, tf)
+                last = dict(candles[-1])
+                if last["time"] == bar_t:
+                    last["close"] = cur_ltp
+                    last["high"] = max(float(last["high"]), cur_ltp)
+                    last["low"] = min(float(last["low"]), cur_ltp)
+                    candles[-1] = last
+                elif bar_t > last["time"]:
+                    candles.append({
+                        "time": bar_t,
+                        "open": cur_ltp,
+                        "high": cur_ltp,
+                        "low": cur_ltp,
+                        "close": cur_ltp,
+                        "volume": 0,
+                    })
         return candles
 
     def _enrich_cached(
@@ -657,8 +876,20 @@ class SmartAPILiveClient:
             o_ct = normalize_candle_type(opt_candle_type)
 
             eq_tok = self.eq_tokens.get(symbol, "")
-            eq_q = self.quotes.get(eq_tok, {"ltp": 0.0, "change": 0.0, "pct": 0.0})
-            spot_candles = self._get_candles("NSE", eq_tok, s_tf, eq_q["ltp"])
+            eq_q = dict(self.quotes.get(eq_tok, {"ltp": 0.0, "change": 0.0, "pct": 0.0}))
+            atm, _, _ = self._get_atm_and_otm_strikes(symbol, eq_q["ltp"])
+            opt_type = "PE" if side_norm == "loser" else "CE"
+            atm_opt_row = self.nfo_options.get((symbol, atm, opt_type), {}) if atm is not None else {}
+            atm_opt_tok = str(atm_opt_row.get("token", ""))
+            atm_opt_q = dict(self.quotes.get(atm_opt_tok, {"ltp": 0.0, "pct": 0.0}))
+
+        # Fetch missing REST history WITHOUT holding self._lock so live WS ticks keep updating every millisecond
+        spot_candles = self._get_candles("NSE", eq_tok, s_tf, eq_q["ltp"])
+        atm_opt_candles = self._get_candles("NFO", atm_opt_tok, o_tf, atm_opt_q["ltp"]) if atm_opt_tok else spot_candles
+
+        with self._lock:
+            eq_q = dict(self.quotes.get(eq_tok, eq_q))
+            atm_opt_q = dict(self.quotes.get(atm_opt_tok, atm_opt_q)) if atm_opt_tok else atm_opt_q
             spot_inds = spot_indicators if spot_indicators is not None else ["ema9", "volume", "rsi14"]
             spot_enriched = self._enrich_cached(f"NSE:{eq_tok}:{s_tf}", spot_candles, s_ct, spot_inds)
             active_strategy = evaluate_915_strategy(spot_candles, side_norm)
@@ -677,13 +908,6 @@ class SmartAPILiveClient:
             gainer_rows = self._attach_strategy_flags(gainers, "gainer", s_tf)
             loser_rows = self._attach_strategy_flags(losers, "loser", s_tf)
 
-            # Real NFO strike ladder for active stock
-            atm, ce_otm_strikes, pe_otm_strikes = self._get_atm_and_otm_strikes(symbol, eq_q["ltp"])
-            opt_type = "PE" if side_norm == "loser" else "CE"
-            atm_opt_row = self.nfo_options.get((symbol, atm, opt_type), {}) if atm is not None else {}
-            atm_opt_tok = str(atm_opt_row.get("token", ""))
-            atm_opt_q = self.quotes.get(atm_opt_tok, {"ltp": 0.0, "pct": 0.0})
-            atm_opt_candles = self._get_candles("NFO", atm_opt_tok, o_tf, atm_opt_q["ltp"]) if atm_opt_tok else spot_candles
             opt_inds = opt_indicators if opt_indicators is not None else ["volume"]
             atm_opt_enriched = self._enrich_cached(
                 f"NFO:{atm_opt_tok or eq_tok}:{o_tf}",
