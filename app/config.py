@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Dict, List, TypedDict
@@ -54,6 +55,38 @@ ALL_FNO_SYMBOLS: List[str] = [
     "YESBANK", "ZYDUSLIFE",
 ]
 
+FNO_SYMBOL_SET = frozenset(ALL_FNO_SYMBOLS)
+
+_CONSTITUENTS_FILE = Path(__file__).resolve().parent / "index_constituents.json"
+_LOADED_INDICES: Dict[str, List[str]] = {}
+if _CONSTITUENTS_FILE.exists():
+    try:
+        _raw_idx = json.loads(_CONSTITUENTS_FILE.read_text(encoding="utf-8"))
+        if isinstance(_raw_idx, dict):
+            _LOADED_INDICES = {
+                str(k): [str(s).strip() for s in v if str(s).strip()]
+                for k, v in _raw_idx.items()
+                if isinstance(v, list)
+            }
+    except Exception:
+        _LOADED_INDICES = {}
+
+_MOMENTUM_50_FALLBACK: List[str] = [
+    "TRENT", "HAL", "BEL", "DIXON", "MAZDOCK", "COCHINSHIP", "RVNL",
+    "SUZLON", "KPITTECH", "OIL", "KALYANKJIL", "PRESTIGE", "OFSS",
+    "CDSL", "MCX", "BSE", "PERSISTENT", "COFORGE", "CGPOWER", "POLYCAB",
+    "CUMMINSIND", "SOLARINDS", "APARINDS", "KAYNES", "PGEL", "WAAREEENER",
+    "PREMIERENE", "BDL", "DATAPATTNS", "GVT&D", "M&M", "BHARTIARTL",
+    "SUNPHARMA", "BAJAJ-AUTO", "TVSMOTOR", "VEDL", "HINDZINC", "PFC",
+    "RECLTD", "INDIGO", "CHOLAFIN", "SIEMENS", "ABB", "POWERINDIA",
+    "JSWENERGY", "LAURUSLABS", "HINDALCO", "ADANIPOWER", "SHRIRAMFIN", "FEDERALBNK",
+]
+_MOMENTUM_50_SYMBOLS: List[str] = _LOADED_INDICES.get("NIFTY500 MOMENTUM 50") or _MOMENTUM_50_FALLBACK
+
+ALL_STOCK_SYMBOLS: List[str] = list(
+    dict.fromkeys(list(ALL_FNO_SYMBOLS) + list(_MOMENTUM_50_SYMBOLS))
+)
+
 # Representative base prices/steps for simulation fallback (in Live Mode, Angel One quotes override all of these)
 _BASE_PRICES: Dict[str, float] = {
     "RELIANCE": 1382.60, "TCS": 4120.15, "HDFCBANK": 857.25, "INFY": 1890.25, "ICICIBANK": 1285.50,
@@ -85,279 +118,34 @@ STOCK_CATALOG: Dict[str, StockMeta] = {
         "price": _BASE_PRICES.get(sym, round(250.0 + (idx * 73 % 2800), 2)),
         "step": _infer_step(_BASE_PRICES.get(sym, 250.0 + (idx * 73 % 2800))),
     }
-    for idx, sym in enumerate(ALL_FNO_SYMBOLS)
+    for idx, sym in enumerate(ALL_STOCK_SYMBOLS)
 }
 
-# Comprehensive NSE / BSE Index Definitions (Broad Market, Sectoral, Thematic, Strategy)
+# Active Index Definitions (User-selected 2 Indices)
 INDEX_CONSTITUENTS: Dict[str, List[str]] = {
-    "All NSE F&O": ALL_FNO_SYMBOLS,
-    "Nifty 50": [
-        "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "LT", "BHARTIARTL",
-        "AXISBANK", "KOTAKBANK", "ITC", "SUNPHARMA", "BAJFINANCE", "BAJAJFINSV", "MARUTI",
-        "M&M", "HCLTECH", "WIPRO", "NTPC", "POWERGRID", "TATASTEEL", "ADANIPORTS", "ADANIENT",
-        "TITAN", "ULTRACEMCO", "HINDUNILVR", "ASIANPAINT", "NESTLEIND", "BAJAJ-AUTO",
-        "EICHERMOT", "HEROMOTOCO", "DRREDDY", "CIPLA", "APOLLOHOSP", "JSWSTEEL", "HINDALCO",
-        "GRASIM", "TECHM", "COALINDIA", "ONGC", "BPCL", "BRITANNIA", "TATACONSUM",
-        "SBILIFE", "HDFCLIFE", "SHRIRAMFIN", "TRENT", "BEL", "INDUSINDBK", "JIOFIN",
-    ],
-    "Nifty Next 50": [
-        "HAL", "ETERNAL", "INDIGO", "DLF", "PFC", "RECLTD", "CHOLAFIN", "SIEMENS",
-        "GAIL", "PIDILITIND", "HAVELLS", "DIVISLAB", "PNB", "BANKBARODA", "CANBK",
-        "VEDL", "HINDZINC", "IOC", "AMBUJACEM", "SHREECEM", "DMART", "TATAPOWER",
-        "ADANIGREEN", "ADANIENSOL", "ADANIPOWER", "BOSCHLTD", "TVSMOTOR", "MOTHERSON",
-        "TORNTPHARM", "ZYDUSLIFE", "VBL", "GODREJCP", "DABUR", "MARICO", "ICICIGI",
-        "ICICILIFE", "LICI", "UNITDSPR", "NAUKRI", "LODHA", "IRFC", "CGPOWER", "ABB",
-    ],
-    "Nifty 100": [],  # Populated below as Nifty 50 + Next 50
-    "Nifty 200": ALL_FNO_SYMBOLS[:170],
-    "Nifty 500": ALL_FNO_SYMBOLS,
-    "Nifty Midcap 50": [
-        "ASHOKLEY", "ASTRAL", "AUBANK", "AUROPHARMA", "BHARATFORG", "BHEL", "COFORGE",
-        "COLPAL", "CONCOR", "CUMMINSIND", "DIXON", "FEDERALBNK", "GODREJPROP", "HDFCAMC",
-        "HINDPETRO", "IDFCFIRSTB", "INDHOTEL", "INDUSTOWER", "JINDALSTEL", "JUBLFOOD",
-        "LUPIN", "MAXHEALTH", "MPHASIS", "MRF" if "MRF" in STOCK_CATALOG else "TIINDIA",
-        "MUTHOOTFIN", "NAUKRI", "NMDC", "OBEROIRLTY", "OFSS", "PAGEIND", "PERSISTENT",
-        "PETRONET", "PHOENIXLTD", "PIIND", "POLYCAB", "PRESTIGE", "SAIL", "SBICARD",
-        "SRF", "SUPREMEIND", "SUZLON", "TATAELXSI", "UPL", "VOLTAS", "YESBANK",
-    ],
-    "Nifty Midcap 100": [
-        "360ONE", "ABCAPITAL", "ALKEM", "ASHOKLEY", "ASTRAL", "AUBANK", "AUROPHARMA",
-        "BANDHANBNK", "BANKINDIA", "BDL", "BHARATFORG", "BHEL", "BIOCON", "BLUESTARCO",
-        "BSE", "CAMS", "CDSL", "COCHINSHIP", "COFORGE", "COLPAL", "CONCOR", "COROMANDEL",
-        "CROMPTON", "CUMMINSIND", "DABUR", "DATAPATTNS", "DELHIVERY", "DIXON", "FEDERALBNK",
-        "FORTIS", "GLENMARK", "GMRAIRPORT", "GODREJPROP", "HDFCAMC", "HINDPETRO", "HUDCO" if "HUDCO" in STOCK_CATALOG else "NBCC",
-        "IDFCFIRSTB", "INDHOTEL", "INDIANB", "INDUSTOWER", "JINDALSTEL", "JUBLFOOD",
-        "KALYANKJIL", "KEI", "KFINTECH", "KPITTECH", "LAURUSLABS", "LICHSGFIN", "LTF",
-        "LUPIN", "MAHABANK", "MANKIND", "MAXHEALTH", "MAZDOCK", "MCX", "MFSL", "MOTILALOFS",
-        "MPHASIS", "MUTHOOTFIN", "NAM-INDIA", "NATIONALUM", "NAVINFLUOR", "NHPC", "NMDC",
-        "NYKAA", "OBEROIRLTY", "OFSS", "OIL", "PATANJALI", "PAYTM", "PERSISTENT", "PETRONET",
-        "PHOENIXLTD", "PIIND", "POLICYBZR", "POLYCAB", "PRESTIGE", "RVNL", "SAIL", "SBICARD",
-        "SOLARINDS", "SONACOMS", "SRF", "SUPREMEIND", "SUZLON", "SWIGGY", "TATAELXSI",
-        "TIINDIA", "UNIONBANK", "UPL", "VOLTAS", "YESBANK",
-    ],
-    "Nifty Midcap 150": [],  # populated below
-    "Nifty Midcap Select": [
-        "ASHOKLEY", "ASTRAL", "AUBANK", "AUROPHARMA", "BHARATFORG", "BHEL", "COFORGE",
-        "CONCOR", "CUMMINSIND", "DIXON", "FEDERALBNK", "GODREJPROP", "HDFCAMC",
-        "HINDPETRO", "IDFCFIRSTB", "INDHOTEL", "INDUSTOWER", "JUBLFOOD", "LUPIN",
-        "MAXHEALTH", "MPHASIS", "OBEROIRLTY", "OFSS", "PERSISTENT", "PIIND", "POLYCAB",
-        "SRF", "SUPREMEIND", "TIINDIA", "UPL", "VOLTAS",
-    ],
-    "Nifty Smallcap 100": [
-        "ACUTAAS", "AMBER", "ANANDRATHI", "ANGELONE", "APARINDS", "ATHERENERG", "BLUESTARCO",
-        "CAMS", "CDSL", "COCHINSHIP", "CROMPTON", "CUB", "DATAPATTNS", "DELHIVERY",
-        "FORCEMOT", "GODFRYPHLP", "GVT&D", "INOXWIND", "KARURVYSYA", "KAYNES", "KEI",
-        "KFINTECH", "LAURUSLABS", "MANAPPURAM", "MCX", "NATIONALUM", "NBCC", "PGEL",
-        "PNBHOUSING", "POWERINDIA", "PREMIERENE", "RADICO", "RBLBANK", "SAGILITY",
-        "SYRMA", "UJJIVANSFB", "UNOMINDA", "VMM", "WAAREEENER",
-    ],
-    "Nifty Smallcap 250": [
-        "ACUTAAS", "AMBER", "ANANDRATHI", "ANGELONE", "APARINDS", "ATHERENERG", "BANDHANBNK",
-        "BLUESTARCO", "CAMS", "CDSL", "COCHINSHIP", "CROMPTON", "CUB", "DATAPATTNS",
-        "DELHIVERY", "FORCEMOT", "GLENMARK", "GODFRYPHLP", "GVT&D", "IDEA", "INOXWIND",
-        "KARURVYSYA", "KAYNES", "KEI", "KFINTECH", "LAURUSLABS", "MANAPPURAM", "MCX",
-        "NATIONALUM", "NBCC", "PGEL", "PNBHOUSING", "POWERINDIA", "PREMIERENE", "RADICO",
-        "RBLBANK", "SAGILITY", "SUZLON", "SYRMA", "UJJIVANSFB", "UNOMINDA", "VMM",
-        "WAAREEENER",
-    ],
-    "Nifty LargeMidcap 250": ALL_FNO_SYMBOLS[:180],
-    "Nifty Bank": [
-        "HDFCBANK", "ICICIBANK", "SBIN", "KOTAKBANK", "AXISBANK", "INDUSINDBK",
-        "BANKBARODA", "PNB", "FEDERALBNK", "AUBANK", "IDFCFIRSTB", "CANBK",
-    ],
-    "Nifty PSU Bank": [
-        "SBIN", "BANKBARODA", "PNB", "CANBK", "BANKINDIA", "INDIANB",
-        "MAHABANK", "UNIONBANK",
-    ],
-    "Nifty Private Bank": [
-        "HDFCBANK", "ICICIBANK", "KOTAKBANK", "AXISBANK", "INDUSINDBK",
-        "FEDERALBNK", "IDFCFIRSTB", "BANDHANBNK", "CUB", "KARURVYSYA", "RBLBANK", "YESBANK",
-    ],
-    "Nifty Financial Services": [
-        "HDFCBANK", "ICICIBANK", "SBIN", "KOTAKBANK", "AXISBANK", "BAJFINANCE",
-        "BAJAJFINSV", "SHRIRAMFIN", "SBILIFE", "HDFCLIFE", "ICICIGI", "ICICILIFE",
-        "CHOLAFIN", "PFC", "RECLTD", "MUTHOOTFIN", "LICHSGFIN", "LICI", "SBICARD",
-        "HDFCAMC", "JIOFIN", "ABCAPITAL", "360ONE", "ANGELONE", "BSE", "MCX", "CDSL", "KFINTECH",
-    ],
-    "Nifty IT": [
-        "TCS", "INFY", "HCLTECH", "WIPRO", "TECHM", "LTM", "COFORGE",
-        "PERSISTENT", "MPHASIS", "OFSS", "KPITTECH", "TATAELXSI", "NAUKRI",
-    ],
-    "Nifty Auto": [
-        "M&M", "MARUTI", "BAJAJ-AUTO", "EICHERMOT", "HEROMOTOCO", "TVSMOTOR",
-        "ASHOKLEY", "BHARATFORG", "MOTHERSON", "BOSCHLTD", "SONACOMS", "TIINDIA",
-        "UNOMINDA", "FORCEMOT", "HYUNDAI", "ATHERENERG", "TMPV",
-    ],
-    "Nifty Pharma": [
-        "SUNPHARMA", "CIPLA", "DRREDDY", "DIVISLAB", "LUPIN", "AUROPHARMA",
-        "TORNTPHARM", "ALKEM", "BIOCON", "GLENMARK", "LAURUSLABS", "MANKIND", "ZYDUSLIFE",
-    ],
-    "Nifty Healthcare": [
-        "SUNPHARMA", "CIPLA", "DRREDDY", "DIVISLAB", "APOLLOHOSP", "MAXHEALTH",
-        "FORTIS", "LUPIN", "AUROPHARMA", "TORNTPHARM", "ALKEM", "BIOCON",
-        "GLENMARK", "LAURUSLABS", "MANKIND", "ZYDUSLIFE", "ACUTAAS",
-    ],
-    "Nifty FMCG": [
-        "ITC", "HINDUNILVR", "NESTLEIND", "BRITANNIA", "TATACONSUM", "VBL",
-        "GODREJCP", "DABUR", "MARICO", "COLPAL", "PATANJALI", "UNITDSPR",
-        "RADICO", "GODFRYPHLP",
-    ],
-    "Nifty Metal": [
-        "TATASTEEL", "JSWSTEEL", "HINDALCO", "VEDL", "HINDZINC", "JINDALSTEL",
-        "SAIL", "NMDC", "NATIONALUM", "APLAPOLLO", "ADANIENT",
-    ],
-    "Nifty Energy": [
-        "RELIANCE", "NTPC", "POWERGRID", "ONGC", "BPCL", "IOC", "HINDPETRO",
-        "GAIL", "OIL", "COALINDIA", "TATAPOWER", "ADANIGREEN", "ADANIENSOL",
-        "ADANIPOWER", "JSWENERGY", "NHPC", "SUZLON", "INOXWIND", "WAAREEENER", "PREMIERENE",
-    ],
-    "Nifty Oil & Gas": [
-        "RELIANCE", "ONGC", "BPCL", "IOC", "HINDPETRO", "GAIL", "OIL", "PETRONET",
-        "ADANIENT", "IGL" if "IGL" in STOCK_CATALOG else "ATGL" if "ATGL" in STOCK_CATALOG else "RELIANCE",
-    ],
-    "Nifty Realty": [
-        "DLF", "LODHA", "GODREJPROP", "OBEROIRLTY", "PRESTIGE", "PHOENIXLTD",
-        "NBCC",
-    ],
-    "Nifty Defence": [
-        "HAL", "BEL", "MAZDOCK", "COCHINSHIP", "BDL", "DATAPATTNS",
-        "SOLARINDS", "BHARATFORG", "ASTRAL" if "ASTRAL" in STOCK_CATALOG else "BEL",
-    ],
-    "Nifty Infrastructure": [
-        "LT", "RELIANCE", "BHARTIARTL", "NTPC", "POWERGRID", "ADANIPORTS",
-        "ULTRACEMCO", "GRASIM", "SHREECEM", "AMBUJACEM", "SIEMENS", "ABB",
-        "CGPOWER", "CUMMINSIND", "GMRAIRPORT", "INDIGO", "INDUSTOWER", "RVNL", "IRFC",
-    ],
-    "Nifty Commodities": [
-        "RELIANCE", "TATASTEEL", "JSWSTEEL", "HINDALCO", "VEDL", "ULTRACEMCO",
-        "GRASIM", "SHREECEM", "AMBUJACEM", "COALINDIA", "ONGC", "NTPC", "PIDILITIND",
-        "SRF", "PIIND", "UPL", "COROMANDEL", "NAVINFLUOR",
-    ],
-    "Nifty Consumer Durables": [
-        "TITAN", "DIXON", "HAVELLS", "VOLTAS", "BLUESTARCO", "CROMPTON",
-        "AMBER", "PGEL", "KALYANKJIL", "WHIRLPOOL" if "WHIRLPOOL" in STOCK_CATALOG else "SYRMA",
-    ],
-    "Nifty Capital Markets": [
-        "BSE", "MCX", "CDSL", "ANGELONE", "CAMS", "KFINTECH", "HDFCAMC",
-        "NAM-INDIA", "MOTILALOFS", "ANANDRATHI", "360ONE",
-    ],
-    "Nifty PSE / CPSE": [
-        "SBIN", "NTPC", "POWERGRID", "ONGC", "COALINDIA", "BPCL", "IOC",
-        "HINDPETRO", "GAIL", "OIL", "HAL", "BEL", "BHEL", "PFC", "RECLTD",
-        "NHPC", "NMDC", "NATIONALUM", "SAIL", "CONCOR", "RVNL", "IRFC",
-        "NBCC", "MAZDOCK", "COCHINSHIP", "BDL",
-    ],
-    "Nifty India Digital": [
-        "TCS", "INFY", "HCLTECH", "WIPRO", "TECHM", "BHARTIARTL", "ETERNAL",
-        "SWIGGY", "PAYTM", "POLICYBZR", "NYKAA", "NAUKRI", "DELHIVERY",
-        "PERSISTENT", "COFORGE", "KPITTECH", "OFSS", "TATAELXSI", "SAGILITY",
-    ],
-    "Nifty EV & New Age Auto": [
-        "M&M", "MARUTI", "BAJAJ-AUTO", "TVSMOTOR", "EICHERMOT", "ATHERENERG",
-        "HYUNDAI", "TMPV", "MOTHERSON", "SONACOMS", "BOSCHLTD", "KPITTECH",
-        "TATAELXSI", "EXIDEIND" if "EXIDEIND" in STOCK_CATALOG else "UNOMINDA",
-    ],
-    "Nifty India Railways PSU": [
-        "IRFC", "RVNL", "CONCOR", "BEL", "BHEL", "SIEMENS", "ABB", "CGPOWER", "TITAGARH" if "TITAGARH" in STOCK_CATALOG else "TIINDIA",
-    ],
-    "Nifty Midcap150 Momentum 50": [
-        "TRENT", "HAL", "BEL", "DIXON", "MAZDOCK", "COCHINSHIP", "RVNL",
-        "SUZLON", "KPITTECH", "OIL", "KALYANKJIL", "PRESTIGE", "OFSS",
-        "CDSL", "MCX", "BSE", "PERSISTENT", "COFORGE", "CGPOWER", "POLYCAB",
-        "CUMMINSIND", "SOLARINDS", "APARINDS", "KAYNES", "PGEL", "WAAREEENER",
-        "PREMIERENE", "BDL", "DATAPATTNS", "GVT&D",
-    ],
-    "Nifty200 Momentum 30": [
-        "TRENT", "BEL", "HAL", "M&M", "BHARTIARTL", "SUNPHARMA", "BAJAJ-AUTO",
-        "ICICIBANK", "SBIN", "NTPC", "PFC", "RECLTD", "VEDL", "HINDZINC",
-        "DIXON", "PERSISTENT", "COFORGE", "TVSMOTOR", "INDIGO", "CHOLAFIN",
-        "CGPOWER", "SIEMENS", "ABB", "CUMMINSIND", "POLYCAB", "SOLARINDS",
-    ],
-    "Nifty200 Alpha 30": [
-        "TRENT", "BEL", "HAL", "DIXON", "MAZDOCK", "COCHINSHIP", "BSE",
-        "CDSL", "MCX", "KALYANKJIL", "KAYNES", "PERSISTENT", "COFORGE",
-        "PRESTIGE", "OFSS", "SOLARINDS", "SUZLON", "POWERINDIA", "APARINDS",
-        "CUMMINSIND", "M&M", "BAJAJ-AUTO", "TVSMOTOR", "JSWENERGY",
-    ],
-    "Nifty India Manufacturing": [
-        "M&M", "MARUTI", "BAJAJ-AUTO", "LT", "SUNPHARMA", "TATASTEEL", "JSWSTEEL",
-        "HINDALCO", "BEL", "HAL", "SIEMENS", "ABB", "CGPOWER", "CUMMINSIND",
-        "DIXON", "POLYCAB", "BHARATFORG", "MOTHERSON", "ASHOKLEY", "SUPREMEIND",
-        "ASTRAL", "SOLARINDS", "APARINDS", "KEI", "VOLTAS", "BLUESTARCO",
-    ],
-    "Nifty Services Sector": [
-        "HDFCBANK", "ICICIBANK", "SBIN", "KOTAKBANK", "AXISBANK", "BAJFINANCE",
-        "TCS", "INFY", "HCLTECH", "WIPRO", "BHARTIARTL", "INDIGO", "ETERNAL",
-        "SWIGGY", "DMART", "INDHOTEL", "NAUKRI", "ADANIPORTS", "CONCOR", "MAXHEALTH",
-    ],
-    "BSE Sensex 30": [
-        "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "LT",
-        "BHARTIARTL", "AXISBANK", "KOTAKBANK", "ITC", "SUNPHARMA", "BAJFINANCE",
-        "BAJAJFINSV", "MARUTI", "M&M", "HCLTECH", "NTPC", "POWERGRID", "TATASTEEL",
-        "ADANIPORTS", "TITAN", "ULTRACEMCO", "HINDUNILVR", "ASIANPAINT", "NESTLEIND",
-        "TECHM", "INDUSINDBK", "ETERNAL", "TRENT",
-    ],
+    "NIFTY F&O": list(ALL_FNO_SYMBOLS),
+    "NIFTY500 MOMENTUM 50": list(_MOMENTUM_50_SYMBOLS),
 }
-
-# Populate composite indices cleanly
-INDEX_CONSTITUENTS["Nifty 100"] = list(dict.fromkeys(INDEX_CONSTITUENTS["Nifty 50"] + INDEX_CONSTITUENTS["Nifty Next 50"]))
-INDEX_CONSTITUENTS["Nifty Midcap 150"] = list(dict.fromkeys(INDEX_CONSTITUENTS["Nifty Midcap 100"] + INDEX_CONSTITUENTS["Nifty Midcap 50"]))
 
 # Keep every constituent valid in STOCK_CATALOG
 for _idx_name, _syms in list(INDEX_CONSTITUENTS.items()):
     INDEX_CONSTITUENTS[_idx_name] = [s for s in dict.fromkeys(_syms) if s in STOCK_CATALOG]
 
 INDEX_CATEGORY: Dict[str, str] = {
-    "All NSE F&O": "All F&O",
-    "Nifty 50": "Broad",
-    "Nifty Next 50": "Broad",
-    "Nifty 100": "Broad",
-    "Nifty 200": "Broad",
-    "Nifty 500": "Broad",
-    "Nifty Midcap 50": "Midcap",
-    "Nifty Midcap 100": "Midcap",
-    "Nifty Midcap 150": "Midcap",
-    "Nifty Midcap Select": "Midcap",
-    "Nifty Smallcap 100": "Smallcap",
-    "Nifty Smallcap 250": "Smallcap",
-    "Nifty LargeMidcap 250": "Broad",
-    "Nifty Bank": "Sectoral",
-    "Nifty PSU Bank": "Sectoral",
-    "Nifty Private Bank": "Sectoral",
-    "Nifty Financial Services": "Sectoral",
-    "Nifty IT": "Sectoral",
-    "Nifty Auto": "Sectoral",
-    "Nifty Pharma": "Sectoral",
-    "Nifty Healthcare": "Sectoral",
-    "Nifty FMCG": "Sectoral",
-    "Nifty Metal": "Sectoral",
-    "Nifty Energy": "Sectoral",
-    "Nifty Oil & Gas": "Sectoral",
-    "Nifty Realty": "Sectoral",
-    "Nifty Defence": "Thematic",
-    "Nifty Infrastructure": "Thematic",
-    "Nifty Commodities": "Thematic",
-    "Nifty Consumer Durables": "Sectoral",
-    "Nifty Capital Markets": "Thematic",
-    "Nifty PSE / CPSE": "Thematic",
-    "Nifty India Digital": "Thematic",
-    "Nifty EV & New Age Auto": "Thematic",
-    "Nifty India Railways PSU": "Thematic",
-    "Nifty Midcap150 Momentum 50": "Strategy",
-    "Nifty200 Momentum 30": "Strategy",
-    "Nifty200 Alpha 30": "Strategy",
-    "Nifty India Manufacturing": "Thematic",
-    "Nifty Services Sector": "Sectoral",
-    "BSE Sensex 30": "Broad",
+    "NIFTY F&O": "All F&O",
+    "NIFTY500 MOMENTUM 50": "Strategy",
 }
 
 INDEX_ALIASES: Dict[str, str] = {
-    "Nifty": "Nifty 50",
-    "Next 50": "Nifty Next 50",
-    "Bank Nifty": "Nifty Bank",
-    "Nifty Midcap": "Nifty Midcap 150",
-    "Momentum 50": "Nifty Midcap150 Momentum 50",
-    "FINNIFTY": "Nifty Financial Services",
+    "Nifty F&O": "NIFTY F&O",
+    "NIFTY FNO": "NIFTY F&O",
+    "F&O": "NIFTY F&O",
+    "All NSE F&O": "NIFTY F&O",
+    "Nifty 500": "NIFTY F&O",
+    "NIFTY 500": "NIFTY F&O",
+    "Momentum 50": "NIFTY500 MOMENTUM 50",
+    "Nifty500 Momentum 50": "NIFTY500 MOMENTUM 50",
+    "Nifty Midcap150 Momentum 50": "NIFTY500 MOMENTUM 50",
 }
 
 INDEX_ORDER: List[str] = list(INDEX_CONSTITUENTS.keys())
@@ -376,7 +164,10 @@ def resolve_index_name(name: str) -> str:
     for k in INDEX_ORDER:
         if k.lower() == low:
             return k
-    return "Nifty 50"
+    for ak, av in INDEX_ALIASES.items():
+        if ak.lower() == low:
+            return av
+    return "NIFTY F&O"
 
 
 def get_settings() -> Dict[str, str]:

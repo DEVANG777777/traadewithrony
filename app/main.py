@@ -115,7 +115,7 @@ async def health() -> Dict:
 
 @app.get("/api/snapshot", dependencies=[Depends(_check_basic_auth)])
 async def get_snapshot(
-    index: str = "Nifty 50",
+    index: str = "NIFTY F&O",
     symbol: str = "RELIANCE",
     side: str = "gainer",
     spot_tf: str = "5m",
@@ -124,6 +124,15 @@ async def get_snapshot(
     opt_ct: str = "candles",
     spot_ind: str = "ema9,volume,rsi14",
     opt_ind: str = "volume",
+    terminal: str = "all",
+    nifty_tf: str = "1m",
+    nifty_ct: str = "candles",
+    nifty_ind: str = "ema9,volume",
+    nifty_opt_tf: str = "1m",
+    nifty_opt_ct: str = "candles",
+    nifty_opt_ind: str = "ema9,volume",
+    nifty_view_dir: str = "auto",
+    nifty_view_target: float = 0.0,
 ) -> Dict:
     return await asyncio.to_thread(
         engine.get_snapshot,
@@ -136,6 +145,15 @@ async def get_snapshot(
         opt_candle_type=opt_ct,
         spot_indicators=[x.strip() for x in spot_ind.split(",") if x.strip()],
         opt_indicators=[x.strip() for x in opt_ind.split(",") if x.strip()],
+        terminal=terminal,
+        nifty_tf=nifty_tf,
+        nifty_candle_type=nifty_ct,
+        nifty_indicators=[x.strip() for x in nifty_ind.split(",") if x.strip()],
+        nifty_opt_tf=nifty_opt_tf,
+        nifty_opt_candle_type=nifty_opt_ct,
+        nifty_opt_indicators=[x.strip() for x in nifty_opt_ind.split(",") if x.strip()],
+        nifty_view_dir=nifty_view_dir,
+        nifty_view_target=nifty_view_target,
     )
 
 
@@ -189,7 +207,7 @@ async def websocket_live(ws: WebSocket) -> None:
         return
     await ws.accept()
     state: Dict = {
-        "index": "Nifty 50",
+        "index": "NIFTY F&O",
         "symbol": "",
         "side": "gainer",
         "spot_tf": "5m",
@@ -198,9 +216,18 @@ async def websocket_live(ws: WebSocket) -> None:
         "opt_candle_type": "candles",
         "spot_indicators": ["ema9", "volume", "rsi14"],
         "opt_indicators": ["volume"],
+        "terminal": "all",
+        "nifty_tf": "1m",
+        "nifty_candle_type": "candles",
+        "nifty_indicators": ["ema9", "volume"],
+        "nifty_opt_tf": "1m",
+        "nifty_opt_candle_type": "candles",
+        "nifty_opt_indicators": ["ema9", "volume"],
+        "nifty_view_dir": "auto",
+        "nifty_view_target": 0.0,
         "req_seq": 0,
     }
-    sent_keys = {"spot": "", "opt": ""}
+    sent_keys = {"spot": "", "opt": "", "nifty": "", "nifty_opt": "", "nifty_sig": "", "t2_lists": ""}
     send_lock = asyncio.Lock()
 
     def _build_snap(allow_delta: bool = True) -> Dict:
@@ -214,7 +241,49 @@ async def websocket_live(ws: WebSocket) -> None:
             opt_candle_type=state["opt_candle_type"],
             spot_indicators=state["spot_indicators"],
             opt_indicators=state["opt_indicators"],
+            terminal=state["terminal"],
+            nifty_tf=state["nifty_tf"],
+            nifty_candle_type=state["nifty_candle_type"],
+            nifty_indicators=state["nifty_indicators"],
+            nifty_opt_tf=state["nifty_opt_tf"],
+            nifty_opt_candle_type=state["nifty_opt_candle_type"],
+            nifty_opt_indicators=state["nifty_opt_indicators"],
+            nifty_view_dir=state["nifty_view_dir"],
+            nifty_view_target=state["nifty_view_target"],
         )
+        nf = snap.get("nifty_index")
+        if nf and nf.get("chart"):
+            nf_c = nf["chart"].get("candles") or []
+            nf_head = int(nf_c[0]["time"]) if nf_c else 0
+            nf_hist = 1 if len(nf_c) > 5 else 0
+            n_key = f"{snap.get('mode')}|{nf['symbol']}|{nf['timeframe']}|{nf['candle_type']}|{','.join(state['nifty_indicators'])}|{nf_head}|{nf_hist}"
+            if allow_delta and sent_keys["nifty"] == n_key:
+                nf["chart"] = _trim_chart_delta(nf["chart"])
+            else:
+                sent_keys["nifty"] = n_key
+            sig_obj = nf.get("signals")
+            if sig_obj:
+                sig_key = f"{snap.get('mode')}|{nf['timeframe']}|{sig_obj.get('sig', '')}"
+                if allow_delta and sent_keys["nifty_sig"] == sig_key:
+                    nf.pop("signals", None)
+                    nf["signals_unchanged"] = True
+                else:
+                    sent_keys["nifty_sig"] = sig_key
+
+        n_op = snap.get("nifty_atm_option")
+        if n_op:
+            if not n_op.get("has_data", True):
+                sent_keys["nifty_opt"] = f"{snap.get('mode')}|NIFTY|NO_DATA"
+            elif n_op.get("chart"):
+                no_c = n_op["chart"].get("candles") or []
+                no_head = int(no_c[0]["time"]) if no_c else 0
+                no_hist = 1 if len(no_c) > 5 else 0
+                no_key = f"{snap.get('mode')}|NIFTY|{n_op.get('strike')}|{n_op.get('option_type')}|{n_op['timeframe']}|{n_op['candle_type']}|{','.join(state['nifty_opt_indicators'])}|{no_head}|{no_hist}"
+                if allow_delta and sent_keys["nifty_opt"] == no_key:
+                    n_op["chart"] = _trim_chart_delta(n_op["chart"])
+                else:
+                    sent_keys["nifty_opt"] = no_key
+
         sp = snap.get("stock_spot")
         if sp and sp.get("chart"):
             sp_c = sp["chart"].get("candles") or []
@@ -227,15 +296,34 @@ async def websocket_live(ws: WebSocket) -> None:
                 sent_keys["spot"] = s_key
 
         op = snap.get("stock_atm_option")
-        if op and op.get("chart"):
-            op_c = op["chart"].get("candles") or []
-            op_head = int(op_c[0]["time"]) if op_c else 0
-            op_hist = 1 if len(op_c) > 5 else 0
-            o_key = f"{snap.get('mode')}|{op['symbol']}|{op['option_type']}|{op['timeframe']}|{op['candle_type']}|{','.join(state['opt_indicators'])}|{op_head}|{op_hist}"
-            if allow_delta and sent_keys["opt"] == o_key:
-                op["chart"] = _trim_chart_delta(op["chart"])
+        if op:
+            if not op.get("has_data", True):
+                sent_keys["opt"] = f"{snap.get('mode')}|{op.get('symbol')}|NO_DATA"
+            elif op.get("chart"):
+                op_c = op["chart"].get("candles") or []
+                op_head = int(op_c[0]["time"]) if op_c else 0
+                op_hist = 1 if len(op_c) > 5 else 0
+                o_key = f"{snap.get('mode')}|{op['symbol']}|{op['option_type']}|{op['timeframe']}|{op['candle_type']}|{','.join(state['opt_indicators'])}|{op_head}|{op_hist}"
+                if allow_delta and sent_keys["opt"] == o_key:
+                    op["chart"] = _trim_chart_delta(op["chart"])
+                else:
+                    sent_keys["opt"] = o_key
+
+        if allow_delta and isinstance(snap.get("gainers"), list) and isinstance(snap.get("losers"), list):
+            list_sig = repr((
+                snap.get("selected_index"),
+                snap.get("selected_symbol"),
+                snap.get("selected_side"),
+                snap.get("scan_progress"),
+                [(r["symbol"], r["ltp"], r["pct"], r.get("stars", 0)) for r in snap["gainers"]],
+                [(r["symbol"], r["ltp"], r["pct"], r.get("stars", 0)) for r in snap["losers"]],
+            ))
+            if sent_keys["t2_lists"] == list_sig:
+                snap.pop("gainers", None)
+                snap.pop("losers", None)
+                snap["lists_unchanged"] = True
             else:
-                sent_keys["opt"] = o_key
+                sent_keys["t2_lists"] = list_sig
         return snap
 
     async def _safe_send(allow_delta: bool = True) -> bool:
@@ -258,10 +346,17 @@ async def websocket_live(ws: WebSocket) -> None:
             while True:
                 msg = await ws.receive_json()
                 if isinstance(msg, dict):
-                    for k in ("index", "symbol", "side", "spot_tf", "opt_tf", "spot_candle_type", "opt_candle_type"):
+                    prev_terminal = state["terminal"]
+                    prev_view = (state["nifty_view_dir"], state["nifty_view_target"])
+                    for k in ("index", "symbol", "side", "spot_tf", "opt_tf", "spot_candle_type", "opt_candle_type", "terminal", "nifty_tf", "nifty_candle_type", "nifty_opt_tf", "nifty_opt_candle_type", "nifty_view_dir"):
                         if k in msg:
                             state[k] = str(msg[k])
-                    for k in ("spot_indicators", "opt_indicators"):
+                    if "nifty_view_target" in msg:
+                        try:
+                            state["nifty_view_target"] = max(0.0, float(msg["nifty_view_target"] or 0.0))
+                        except (TypeError, ValueError):
+                            state["nifty_view_target"] = 0.0
+                    for k in ("spot_indicators", "opt_indicators", "nifty_indicators", "nifty_opt_indicators"):
                         if k in msg and isinstance(msg[k], list):
                             state[k] = [str(x) for x in msg[k]]
                     if "req_seq" in msg:
@@ -269,9 +364,18 @@ async def websocket_live(ws: WebSocket) -> None:
                             state["req_seq"] = max(int(state["req_seq"]), int(msg["req_seq"]))
                         except (TypeError, ValueError):
                             pass
-                    if msg.get("force_full"):
+                    if (state["nifty_view_dir"], state["nifty_view_target"]) != prev_view:
+                        sent_keys["nifty_sig"] = ""
+                        sent_keys["nifty_opt"] = ""
+                    if "index" in msg or "side" in msg or "symbol" in msg:
+                        sent_keys["t2_lists"] = ""
+                    if msg.get("force_full") or state["terminal"] != prev_terminal:
                         sent_keys["spot"] = ""
                         sent_keys["opt"] = ""
+                        sent_keys["nifty"] = ""
+                        sent_keys["nifty_opt"] = ""
+                        sent_keys["nifty_sig"] = ""
+                        sent_keys["t2_lists"] = ""
                     if not await _safe_send(True):
                         break
         except (WebSocketDisconnect, RuntimeError):

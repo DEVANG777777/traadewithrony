@@ -15,19 +15,35 @@ import requests
 from SmartApi import SmartConnect
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
-from app.config import DATA_DIR, INDEX_CONSTITUENTS, INDEX_META, INDEX_ORDER, STOCK_CATALOG, get_settings, has_smartapi_credentials, resolve_index_name
+from app.config import (
+    DATA_DIR,
+    FNO_SYMBOL_SET,
+    INDEX_CONSTITUENTS,
+    INDEX_META,
+    INDEX_ORDER,
+    STOCK_CATALOG,
+    get_settings,
+    has_smartapi_credentials,
+    resolve_index_name,
+)
 from app.indicators import (
     TIMEFRAME_CONFIG,
     enrich_candles_with_indicators,
+    evaluate_915_from_live_bar,
     evaluate_915_strategy,
+    extract_prev_day_baseline,
     normalize_candle_type,
     normalize_timeframe,
 )
+from app.nifty_signals import collect_candidate_pairs, evaluate_nifty_ema9_oi_signals
 
 logger = logging.getLogger("smartapi_live")
 IST = timezone(timedelta(hours=5, minutes=30))
 SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 SCRIP_MASTER_PATH = DATA_DIR / "OpenAPIScripMaster.json"
+BASELINE_CACHE_PATH = DATA_DIR / "prev_day_baseline.json"
+STRATEGY_CACHE_PATH = DATA_DIR / "strategy_915_cache.json"
+NIFTY_OI_CACHE_PATH = DATA_DIR / "nifty_oi_cache.json"
 
 INDEX_TOKENS = {
     "NIFTY 50": {"exchange": "NSE", "exch_code": SmartWebSocketV2.NSE_CM, "token": "99926000"},
@@ -38,6 +54,19 @@ INDEX_TOKENS = {
 
 def _is_nse_market_open(now_ist: datetime) -> bool:
     return now_ist.weekday() < 5 and (9, 15) <= (now_ist.hour, now_ist.minute) <= (15, 30)
+
+
+def _strategy_window_state(now_ist: datetime) -> str:
+    """Return 09:15 strategy phase: waiting_919 | live_919 | post_920 | off_market."""
+    if now_ist.weekday() < 5:
+        t = (now_ist.hour, now_ist.minute, now_ist.second)
+        if (9, 0, 0) <= t < (9, 19, 0):
+            return "waiting_919"
+        if (9, 19, 0) <= t < (9, 20, 5):
+            return "live_919"
+        if (9, 20, 5) <= t <= (15, 30, 0):
+            return "post_920"
+    return "off_market"
 
 
 def _align_ist_bar_ts(ts_sec: float, tf: str) -> int:
@@ -75,6 +104,16 @@ class SmartAPILiveClient:
         self.expiry_by_name: Dict[str, str] = {}
         self.lotsize_by_name: Dict[str, int] = {}
         self.token_to_opt: Dict[str, Tuple[str, float, str]] = {}
+        self.nifty_fut_token: str = ""
+        self.nifty_fut_symbol: str = ""
+        self.nifty_fut_lotsize: int = 65
+        self._nifty_opt_oi_hist: Dict[Tuple[str, int, str], Dict[int, float]] = {}
+        self._nifty_opt_oi_fetched_ts: Dict[Tuple[str, int, str], float] = {}
+        self._nifty_oi_targets: List[Tuple[int, str]] = []
+        self._live_nifty_otm3_oi: Dict[int, Tuple[float, float]] = {}
+        self._nifty_oi_thread: Optional[threading.Thread] = None
+        self._nifty_sig_cache: Dict[str, Tuple[Tuple, Dict]] = {}
+        self._load_nifty_oi_cache()
 
         # Live tick state
         self.quotes: Dict[str, Dict] = {}
@@ -94,6 +133,14 @@ class SmartAPILiveClient:
         self._chart_priority_until: float = 0.0
         self._active_symbol: str = "RELIANCE"
         self._active_side: str = "gainer"
+        self._prev_day_baselines: Dict[str, Dict] = {}
+        self._baseline_date_iso: str = ""
+        self._baseline_dirty_count: int = 0
+        self._last_919_quote_refresh_day: str = ""
+        self._last_919_mid_refresh_day: str = ""
+        self._strategy_dirty_count: int = 0
+        self._load_prev_day_baselines()
+        self._load_strategy_cache()
 
     def start(self) -> Tuple[bool, str]:
         """Authenticate with SmartAPI, load scrip master, and start WebSocket V2 thread."""
@@ -120,8 +167,11 @@ class SmartAPILiveClient:
             feed_token = sc.getfeedToken()
             self.smart_api = sc
 
+            self._load_prev_day_baselines()
+            self._load_strategy_cache()
             self._load_scrip_master()
             self._seed_initial_market_quotes()
+            self._seed_default_strategy_targets()
 
             sws = SmartWebSocketV2(
                 auth_token=auth_token,
@@ -147,6 +197,13 @@ class SmartAPILiveClient:
                 name="Strategy-915-Scanner",
             )
             self._scanner_thread.start()
+
+            self._nifty_oi_thread = threading.Thread(
+                target=self._nifty_oi_loader_loop,
+                daemon=True,
+                name="Nifty-OI-History",
+            )
+            self._nifty_oi_thread.start()
 
             self.connected = True
             self.status_message = "Connected to Angel One SmartAPI"
@@ -191,6 +248,7 @@ class SmartAPILiveClient:
         now_dt = datetime.now(IST).date()
 
         nfo_candidates: Dict[str, List[Tuple[datetime.date, Dict]]] = {}
+        nifty_fut_candidates: List[Tuple[datetime.date, Dict]] = []
         self.eq_tokens.clear()
         self.token_to_eq.clear()
 
@@ -204,8 +262,13 @@ class SmartAPILiveClient:
                 if base in wanted:
                     self.eq_tokens[base] = tok
                     self.token_to_eq[tok] = base
+            elif exch == "NSE" and sym.endswith(("-BE", "-RR")):
+                base = sym.rsplit("-", 1)[0]
+                if base in wanted and base not in self.eq_tokens:
+                    self.eq_tokens[base] = tok
+                    self.token_to_eq[tok] = base
             elif exch == "NFO" and row.get("instrumenttype") in ("OPTIDX", "OPTSTK"):
-                if name == "NIFTY" or name in wanted:
+                if name == "NIFTY" or name in FNO_SYMBOL_SET:
                     exp_str = row.get("expiry", "")
                     try:
                         exp_dt = datetime.strptime(exp_str, "%d%b%Y").date()
@@ -213,6 +276,30 @@ class SmartAPILiveClient:
                         continue
                     if exp_dt >= now_dt:
                         nfo_candidates.setdefault(name, []).append((exp_dt, row))
+            elif exch == "NFO" and row.get("instrumenttype") == "FUTIDX" and name == "NIFTY":
+                exp_str = row.get("expiry", "")
+                try:
+                    exp_dt = datetime.strptime(exp_str, "%d%b%Y").date()
+                except ValueError:
+                    continue
+                if exp_dt >= now_dt:
+                    nifty_fut_candidates.append((exp_dt, row))
+
+        self.nifty_fut_token = ""
+        self.nifty_fut_symbol = ""
+        self.nifty_fut_lotsize = 65
+        if nifty_fut_candidates:
+            nearest_fut_dt, nearest_fut_row = min(nifty_fut_candidates, key=lambda x: x[0])
+            self.nifty_fut_token = str(nearest_fut_row.get("token", ""))
+            self.nifty_fut_symbol = str(nearest_fut_row.get("symbol", ""))
+            try:
+                self.nifty_fut_lotsize = max(1, int(nearest_fut_row.get("lotsize", 65) or 65))
+            except (TypeError, ValueError):
+                self.nifty_fut_lotsize = 65
+            logger.info(
+                "Selected NIFTY Futures for index volume: %s (token=%s, exp=%s, lotsize=%d)",
+                self.nifty_fut_symbol, self.nifty_fut_token, nearest_fut_dt, self.nifty_fut_lotsize,
+            )
 
         self.nfo_options.clear()
         self.strikes_by_name.clear()
@@ -252,7 +339,8 @@ class SmartAPILiveClient:
             for item in items:
                 tok = str(item.get("symbolToken", ""))
                 ltp = float(item.get("ltp", 0) or 0)
-                if ltp <= 0:
+                oi_val = int(item.get("opnInterest", 0) or 0)
+                if ltp <= 0 and oi_val <= 0:
                     continue
                 close = float(item.get("close", ltp) or ltp)
                 net_chg = item.get("netChange")
@@ -264,7 +352,7 @@ class SmartAPILiveClient:
                     "close": round(close, 2),
                     "change": round(chg, 2),
                     "pct": round(pct, 2),
-                    "oi": int(item.get("opnInterest", 0) or 0),
+                    "oi": oi_val,
                     "volume": int(item.get("tradeVolume", 0) or 0),
                     "open_day": round(float(item.get("open", 0) or 0), 2),
                     "high_day": round(float(item.get("high", 0) or 0), 2),
@@ -291,6 +379,13 @@ class SmartAPILiveClient:
             self._ingest_market_data_items((res or {}).get("data", {}).get("fetched", []))
         except Exception as exc:
             logger.warning("SENSEX MarketData failed: %s", exc)
+
+        if self.nifty_fut_token:
+            try:
+                res = self.smart_api.getMarketData("FULL", {"NFO": [self.nifty_fut_token]})
+                self._ingest_market_data_items((res or {}).get("data", {}).get("fetched", []))
+            except Exception as exc:
+                logger.warning("NIFTY Futures MarketData seed failed: %s", exc)
 
     def _get_atm_and_otm_strikes(self, underlying: str, spot_ltp: float) -> Tuple[Optional[float], List[float], List[float]]:
         """Return (atm_strike, [3 OTM CE strikes ascending], [3 OTM PE strikes descending]) from real NFO ladder."""
@@ -349,10 +444,14 @@ class SmartAPILiveClient:
             {"exchangeType": SmartWebSocketV2.NSE_CM, "tokens": nse_tokens},
             {"exchangeType": SmartWebSocketV2.BSE_CM, "tokens": [INDEX_TOKENS["SENSEX"]["token"]]},
         ]
+        if self.nifty_fut_token:
+            token_groups.append({"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": [self.nifty_fut_token]})
         try:
             self.sws.subscribe("core_eq", SmartWebSocketV2.QUOTE, token_groups)
             self._subscribed_tokens.update(nse_tokens)
             self._subscribed_tokens.add(INDEX_TOKENS["SENSEX"]["token"])
+            if self.nifty_fut_token:
+                self._subscribed_tokens.add(self.nifty_fut_token)
             self._ensure_option_subscriptions(self._active_symbol)
         except Exception as exc:
             logger.warning("Core WS subscribe failed: %s", exc)
@@ -485,7 +584,242 @@ class SmartAPILiveClient:
                         }
                     )
 
-    def _fetch_candles_rest(self, exchange: str, token: str, tf: str, is_chart: bool = False) -> List[Dict]:
+    def _load_prev_day_baselines(self) -> None:
+        today_iso = datetime.now(IST).date().isoformat()
+        with self._lock:
+            self._baseline_date_iso = today_iso
+            self._prev_day_baselines = {}
+            self._baseline_dirty_count = 0
+            if not BASELINE_CACHE_PATH.exists():
+                return
+            try:
+                payload = json.loads(BASELINE_CACHE_PATH.read_text(encoding="utf-8"))
+                if payload.get("date") == today_iso and isinstance(payload.get("baselines"), dict):
+                    self._prev_day_baselines = payload["baselines"]
+            except Exception as exc:
+                logger.warning("Failed reading baseline cache: %s", exc)
+
+    def _save_prev_day_baselines(self) -> None:
+        with self._lock:
+            payload = {
+                "date": self._baseline_date_iso or datetime.now(IST).date().isoformat(),
+                "baselines": dict(self._prev_day_baselines),
+            }
+            self._baseline_dirty_count = 0
+        try:
+            BASELINE_CACHE_PATH.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Failed saving baseline cache: %s", exc)
+
+    def _load_strategy_cache(self) -> None:
+        now_ist = datetime.now(IST)
+        win = _strategy_window_state(now_ist)
+        today_iso = now_ist.date().isoformat()
+        if win in ("waiting_919", "live_919") or not STRATEGY_CACHE_PATH.exists():
+            return
+        try:
+            payload = json.loads(STRATEGY_CACHE_PATH.read_text(encoding="utf-8"))
+            entries = payload.get("entries")
+            if not isinstance(entries, dict):
+                return
+            keep_date = today_iso if win == "post_920" else None
+            if keep_date is None:
+                dates = [
+                    str(v.get("first_date"))
+                    for v in entries.values()
+                    if isinstance(v, dict) and v.get("first_date")
+                ]
+                if not dates:
+                    return
+                max_date = max(dates)
+                try:
+                    max_dt = datetime.fromisoformat(max_date).date()
+                except ValueError:
+                    return
+                if (now_ist.date() - max_dt).days > 5:
+                    return
+                keep_date = max_date
+            now_ts = time.time()
+            loaded = 0
+            with self._lock:
+                for k, strat in entries.items():
+                    if not isinstance(strat, dict) or strat.get("first_date") != keep_date:
+                        continue
+                    parts = str(k).split("|")
+                    if len(parts) != 3:
+                        continue
+                    sym, tf, side = parts
+                    if tf == "5m" and side in ("gainer", "loser"):
+                        self._strategy_cache[(sym, tf, side)] = (now_ts, strat)
+                        loaded += 1
+            if loaded:
+                logger.info("Loaded %d cached 9:15 strategy entries for %s", loaded, keep_date)
+        except Exception as exc:
+            logger.warning("Failed reading strategy_915_cache: %s", exc)
+
+    def _save_strategy_cache(self) -> None:
+        with self._lock:
+            out: Dict[str, Dict] = {}
+            for (sym, tf, side), (_ts, strat) in self._strategy_cache.items():
+                if (
+                    tf == "5m"
+                    and isinstance(strat, dict)
+                    and strat.get("first_date")
+                    and strat.get("source") != "live_919"
+                ):
+                    out[f"{sym}|{tf}|{side}"] = strat
+            self._strategy_dirty_count = 0
+        if not out:
+            return
+        try:
+            STRATEGY_CACHE_PATH.write_text(
+                json.dumps({"saved_at": int(time.time()), "entries": out}),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("Failed saving strategy_915_cache: %s", exc)
+
+    def _seed_default_strategy_targets(self) -> None:
+        """Seed prioritized deduplicated 9:15 targets + Option OI for pre-loaded matches right at boot."""
+        with self._lock:
+            syms_seen: set[str] = set()
+            pool: List[Dict] = []
+            for idx_name in ("NIFTY F&O", "NIFTY500 MOMENTUM 50"):
+                for sym in INDEX_CONSTITUENTS.get(idx_name, []):
+                    if sym in syms_seen:
+                        continue
+                    tok = self.eq_tokens.get(sym, "")
+                    if not tok:
+                        continue
+                    syms_seen.add(sym)
+                    q = self.quotes.get(tok, {"ltp": 0.0, "pct": 0.0})
+                    pool.append({"symbol": sym, "token": tok, "ltp": float(q.get("ltp", 0.0) or 0.0), "pct": float(q.get("pct", 0.0) or 0.0)})
+            if not pool:
+                return
+            gainers = sorted(pool, key=lambda x: x["pct"], reverse=True)
+            losers = sorted(pool, key=lambda x: x["pct"])
+            targets: List[Tuple[str, str, str, str]] = []
+            added: set[str] = set()
+            for i in range(30):
+                if i < len(gainers) and gainers[i]["symbol"] not in added:
+                    g = gainers[i]
+                    added.add(g["symbol"])
+                    targets.append((g["symbol"], g["token"], "5m", "gainer"))
+                if i < len(losers) and losers[i]["symbol"] not in added:
+                    l = losers[i]
+                    added.add(l["symbol"])
+                    targets.append((l["symbol"], l["token"], "5m", "loser"))
+            for x in sorted(pool, key=lambda z: abs(z["pct"]), reverse=True):
+                if x["symbol"] not in added:
+                    added.add(x["symbol"])
+                    targets.append((x["symbol"], x["token"], "5m", "loser" if x["pct"] < 0 else "gainer"))
+            self._strategy_targets = targets
+
+            s_seed_all: List[str] = []
+            s_sub_all: List[str] = []
+            for x in pool:
+                sym = x["symbol"]
+                for r_side in ("gainer", "loser"):
+                    hit = self._strategy_cache.get((sym, "5m", r_side))
+                    if hit and isinstance(hit[1], dict) and hit[1].get("matched"):
+                        _, _, _, _, ss, sb = self._eval_stock_otm3_oi(sym, x["ltp"], r_side)
+                        s_seed_all.extend(ss)
+                        s_sub_all.extend(sb)
+            if s_seed_all or s_sub_all:
+                self._ensure_nfo_tokens_seeded_and_subscribed(s_seed_all, s_sub_all)
+
+    def _record_baseline_from_candles(self, symbol: str, candles: List[Dict], tf: str) -> None:
+        if not symbol or tf != "5m" or not candles:
+            return
+        now_ist = datetime.now(IST)
+        today = now_ist.date()
+        today_iso = today.isoformat()
+        base = extract_prev_day_baseline(candles, target_date=today)
+        if not base:
+            return
+        need_save = False
+        with self._lock:
+            if self._baseline_date_iso != today_iso:
+                self._baseline_date_iso = today_iso
+                self._prev_day_baselines.clear()
+                self._baseline_dirty_count = 0
+            if symbol not in self._prev_day_baselines or self._prev_day_baselines[symbol] != base:
+                self._prev_day_baselines[symbol] = base
+                self._baseline_dirty_count += 1
+                if self._baseline_dirty_count >= 10:
+                    need_save = True
+        if need_save:
+            self._save_prev_day_baselines()
+
+    def _build_live_915_bar(self, token: str, now_ist: datetime) -> Optional[Dict]:
+        """Build today's live 09:15 5m OHLCV bar from exchange quote + 1m WS bars."""
+        if not token:
+            return None
+        q = self.quotes.get(token)
+        if not q:
+            return None
+        ltp = float(q.get("ltp") or 0.0)
+        if ltp <= 0:
+            return None
+
+        open_d = float(q.get("open_day") or 0.0)
+        high_d = float(q.get("high_day") or 0.0)
+        low_d = float(q.get("low_day") or 0.0)
+        day_vol = int(q.get("volume") or 0)
+
+        t_915 = int(now_ist.replace(hour=9, minute=15, second=0, microsecond=0).timestamp())
+        t_920 = t_915 + 300
+        ws_bars = [
+            b for b in self._ws_1m_bars.get(token, ())
+            if t_915 <= int(b.get("time", 0)) < t_920
+        ]
+
+        if open_d > 0:
+            o = open_d
+            h = max(high_d, ltp, o)
+            l = min(x for x in (low_d, ltp, o) if x > 0)
+            cl = float(ws_bars[-1]["close"]) if ws_bars else ltp
+            if ws_bars:
+                h = max(h, max(float(b["high"]) for b in ws_bars))
+                l = min(l, min(float(b["low"]) for b in ws_bars))
+            vol = max(day_vol, sum(int(b.get("volume", 0)) for b in ws_bars))
+        elif ws_bars:
+            o = float(ws_bars[0]["open"])
+            h = max(float(b["high"]) for b in ws_bars)
+            l = min(float(b["low"]) for b in ws_bars)
+            cl = float(ws_bars[-1]["close"])
+            vol = max(day_vol, sum(int(b.get("volume", 0)) for b in ws_bars))
+        else:
+            o = h = l = cl = ltp
+            vol = day_vol
+
+        return {
+            "time": t_915,
+            "open": round(o, 2),
+            "high": round(h, 2),
+            "low": round(l, 2),
+            "close": round(cl, 2),
+            "volume": int(vol),
+        }
+
+    def _refresh_all_nse_quotes_fast(self) -> None:
+        """Fast REST quote refresh across all tracked NSE symbols right at 09:19 IST."""
+        if not self.smart_api:
+            return
+        with self._lock:
+            all_nse = [INDEX_TOKENS["NIFTY 50"]["token"], INDEX_TOKENS["BANK NIFTY"]["token"]] + list(self.eq_tokens.values())
+        for i in range(0, len(all_nse), 50):
+            if self._stop_event.is_set():
+                return
+            batch = all_nse[i:i + 50]
+            try:
+                res = self.smart_api.getMarketData("FULL", {"NSE": batch})
+                self._ingest_market_data_items((res or {}).get("data", {}).get("fetched", []))
+            except Exception as exc:
+                logger.warning("Fast 09:19 MarketData batch failed: %s", exc)
+            time.sleep(0.08)
+
+    def _fetch_candles_rest(self, exchange: str, token: str, tf: str, is_chart: bool = False, fast_scan: bool = False) -> List[Dict]:
         """Fetch historical 7-day candles from SmartAPI REST with global rate-limit protection."""
         if not self.smart_api or not token:
             return []
@@ -505,7 +839,8 @@ class SmartAPILiveClient:
                 return []
             if is_chart and now_locked < self._rate_limit_until:
                 return []
-            wait_gap = 0.40 - (now_locked - self._last_rest_ts)
+            min_gap = 0.34 if fast_scan else 0.36
+            wait_gap = min_gap - (now_locked - self._last_rest_ts)
             if wait_gap > 0:
                 time.sleep(wait_gap)
             self._last_rest_ts = time.time()
@@ -550,39 +885,158 @@ class SmartAPILiveClient:
         return candles
 
     def _strategy_scanner_loop(self) -> None:
-        """Background rate-limited scanner evaluating 09:15 9EMA + Vol strategy across Top 10 Gainers & Losers."""
+        """Background rate-limited scanner evaluating 09:15 strategy with pre-warming & 09:19 instant trigger."""
         while not self._stop_event.is_set():
             now = time.time()
             if now < self._chart_priority_until or now < self._rate_limit_until:
-                self._stop_event.wait(0.8)
+                self._stop_event.wait(0.5)
                 continue
 
             with self._lock:
                 targets = list(self._strategy_targets)
+                all_eq_items = list(self.eq_tokens.items())
+
             now_ist = datetime.now(IST)
-            is_open = _is_nse_market_open(now_ist)
-            # Once 09:15 bar has closed (after 09:22 IST) or off-market, 9:15 result stays valid longer
-            early_open = is_open and (now_ist.hour == 9 and now_ist.minute <= 25)
-            strat_ttl = 45.0 if early_open else 300.0
+            today_iso = now_ist.date().isoformat()
+            win = _strategy_window_state(now_ist)
+
+            if win == "waiting_919":
+                with self._lock:
+                    if self._baseline_date_iso != today_iso:
+                        self._baseline_date_iso = today_iso
+                        self._prev_day_baselines.clear()
+                        self._baseline_dirty_count = 0
+                    known = set(self._prev_day_baselines.keys())
+                candidate = None
+                for sym, tok, _tf, _side in targets:
+                    if sym not in known and tok:
+                        candidate = (sym, tok)
+                        break
+                if candidate is None:
+                    for sym, tok in all_eq_items:
+                        if sym not in known and tok:
+                            candidate = (sym, tok)
+                            break
+                if not candidate:
+                    self._stop_event.wait(0.5)
+                    continue
+                sym, tok = candidate
+                candles = self._fetch_candles_rest("NSE", tok, "5m", is_chart=False)
+                if candles:
+                    with self._lock:
+                        cur_day_vol = int(self.quotes.get(tok, {}).get("volume", 0) or 0)
+                        self.candles_cache[f"NSE:{tok}:5m"] = (time.time(), candles, cur_day_vol)
+                    self._record_baseline_from_candles(sym, candles, "5m")
+                self._stop_event.wait(0.25)
+                continue
+
+            if win == "live_919":
+                trigger_refresh = False
+                with self._lock:
+                    if self._last_919_quote_refresh_day != today_iso:
+                        self._last_919_quote_refresh_day = today_iso
+                        trigger_refresh = True
+                    elif now_ist.second >= 15 and self._last_919_mid_refresh_day != today_iso:
+                        self._last_919_mid_refresh_day = today_iso
+                        trigger_refresh = True
+                if trigger_refresh:
+                    threading.Thread(target=self._refresh_all_nse_quotes_fast, daemon=True, name="Fast-919-Quotes").start()
+
+                missing_item = None
+                with self._lock:
+                    if self._baseline_date_iso != today_iso:
+                        self._baseline_date_iso = today_iso
+                        self._prev_day_baselines.clear()
+                    for sym, tok, tf, row_side in targets:
+                        base = self._prev_day_baselines.get(sym)
+                        if base:
+                            live_bar = self._build_live_915_bar(tok, now_ist)
+                            if live_bar:
+                                ltp_now = float(self.quotes.get(tok, {}).get("ltp", 0.0) or 0.0)
+                                s_seed_all: List[str] = []
+                                s_sub_all: List[str] = []
+                                for eval_side in ("gainer", "loser"):
+                                    strat = evaluate_915_from_live_bar(base, live_bar, eval_side)
+                                    self._strategy_cache[(sym, "5m", eval_side)] = (now, strat)
+                                    if strat.get("matched"):
+                                        _, _, _, _, s_seed, s_sub = self._eval_stock_otm3_oi(sym, ltp_now, eval_side)
+                                        s_seed_all.extend(s_seed)
+                                        s_sub_all.extend(s_sub)
+                                if s_seed_all or s_sub_all:
+                                    self._ensure_nfo_tokens_seeded_and_subscribed(s_seed_all, s_sub_all)
+                        elif missing_item is None and tok:
+                            missing_item = (sym, tok, tf, row_side)
+
+                if not missing_item:
+                    self._stop_event.wait(0.5)
+                    continue
+
+                sym, tok, tf, row_side = missing_item
+                candles = self._fetch_candles_rest("NSE", tok, "5m", is_chart=False, fast_scan=True)
+                if candles:
+                    with self._lock:
+                        cur_day_vol = int(self.quotes.get(tok, {}).get("volume", 0) or 0)
+                        self.candles_cache[f"NSE:{tok}:5m"] = (time.time(), candles, cur_day_vol)
+                    self._record_baseline_from_candles(sym, candles, "5m")
+                    with self._lock:
+                        base = self._prev_day_baselines.get(sym)
+                        live_bar = self._build_live_915_bar(tok, now_ist)
+                        if base and live_bar:
+                            ltp_now = float(self.quotes.get(tok, {}).get("ltp", 0.0) or 0.0)
+                            now_done = time.time()
+                            s_seed_all = []
+                            s_sub_all = []
+                            for eval_side in ("gainer", "loser"):
+                                strat = evaluate_915_from_live_bar(base, live_bar, eval_side)
+                                self._strategy_cache[(sym, "5m", eval_side)] = (now_done, strat)
+                                if strat.get("matched"):
+                                    _, _, _, _, s_seed, s_sub = self._eval_stock_otm3_oi(sym, ltp_now, eval_side)
+                                    s_seed_all.extend(s_seed)
+                                    s_sub_all.extend(s_sub)
+                            if s_seed_all or s_sub_all:
+                                self._ensure_nfo_tokens_seeded_and_subscribed(s_seed_all, s_sub_all)
+                self._stop_event.wait(0.02)
+                continue
+
+            # post_920 or off_market: evaluate & confirm closed 09:15 bar via REST candles (both sides per fetch!)
+            strat_ttl = 21600.0
 
             next_item = None
             with self._lock:
                 for item in targets:
                     sym, tok, tf, row_side = item
-                    hit = self._strategy_cache.get((sym, tf, row_side))
-                    if not hit or (now - hit[0]) >= strat_ttl:
+                    hit_g = self._strategy_cache.get((sym, tf, "gainer"))
+                    hit_l = self._strategy_cache.get((sym, tf, "loser"))
+                    g_fresh = bool(
+                        hit_g
+                        and not (win == "post_920" and hit_g[1].get("source") == "live_919")
+                        and (now - hit_g[0]) < strat_ttl
+                    )
+                    l_fresh = bool(
+                        hit_l
+                        and not (win == "post_920" and hit_l[1].get("source") == "live_919")
+                        and (now - hit_l[0]) < strat_ttl
+                    )
+                    if not (g_fresh and l_fresh):
                         next_item = item
                         break
 
             if not next_item:
-                self._stop_event.wait(0.8)
+                if self._strategy_dirty_count > 0:
+                    self._save_strategy_cache()
+                self._stop_event.wait(1.0)
                 continue
 
             sym, tok, tf, row_side = next_item
             cache_key = f"NSE:{tok}:{tf}"
             with self._lock:
                 cached = self.candles_cache.get(cache_key)
-                candles = list(cached[1]) if (cached and (now - cached[0]) < strat_ttl) else None
+                cached_fresh = bool(cached and (now - cached[0]) < strat_ttl)
+                if win == "post_920" and cached:
+                    cached_dt = datetime.fromtimestamp(cached[0], tz=IST)
+                    if cached_dt.date() == now_ist.date() and (cached_dt.hour, cached_dt.minute, cached_dt.second) < (9, 20, 5):
+                        cached_fresh = False
+                candles = list(cached[1]) if cached_fresh else None
                 cur_day_vol = int(self.quotes.get(tok, {}).get("volume", 0) or 0)
 
             if candles is None:
@@ -590,15 +1044,45 @@ class SmartAPILiveClient:
                 if candles:
                     with self._lock:
                         self.candles_cache[cache_key] = (time.time(), candles, cur_day_vol)
-                self._stop_event.wait(0.9)
+                    self._record_baseline_from_candles(sym, candles, tf)
+                    self._stop_event.wait(0.02)
+                else:
+                    self._stop_event.wait(0.4)
 
             if candles:
-                strat = evaluate_915_strategy(candles, row_side)
+                strat_g = evaluate_915_strategy(candles, "gainer")
+                strat_l = evaluate_915_strategy(candles, "loser")
+                now_done = time.time()
+                need_save = False
                 with self._lock:
-                    self._strategy_cache[(sym, tf, row_side)] = (time.time(), strat)
+                    self._strategy_cache[(sym, tf, "gainer")] = (now_done, strat_g)
+                    self._strategy_cache[(sym, tf, "loser")] = (now_done, strat_l)
+                    if strat_g.get("first_date") or strat_l.get("first_date"):
+                        self._strategy_dirty_count += 1
+                        if self._strategy_dirty_count >= 12:
+                            need_save = True
+                    ltp_now = float(self.quotes.get(tok, {}).get("ltp", 0.0) or 0.0)
+                    s_seed_all = []
+                    s_sub_all = []
+                    if strat_g.get("matched"):
+                        _, _, _, _, ss, sb = self._eval_stock_otm3_oi(sym, ltp_now, "gainer")
+                        s_seed_all.extend(ss)
+                        s_sub_all.extend(sb)
+                    if strat_l.get("matched"):
+                        _, _, _, _, ss, sb = self._eval_stock_otm3_oi(sym, ltp_now, "loser")
+                        s_seed_all.extend(ss)
+                        s_sub_all.extend(sb)
+                    if s_seed_all or s_sub_all:
+                        self._ensure_nfo_tokens_seeded_and_subscribed(s_seed_all, s_sub_all)
+                if need_save:
+                    self._save_strategy_cache()
             elif time.time() >= self._rate_limit_until and time.time() >= self._chart_priority_until:
                 with self._lock:
-                    self._strategy_cache[(sym, tf, row_side)] = (time.time(), {"matched": False, "side": row_side})
+                    now_fail = time.time()
+                    if (sym, tf, "gainer") not in self._strategy_cache:
+                        self._strategy_cache[(sym, tf, "gainer")] = (now_fail, {"matched": False, "side": "gainer"})
+                    if (sym, tf, "loser") not in self._strategy_cache:
+                        self._strategy_cache[(sym, tf, "loser")] = (now_fail, {"matched": False, "side": "loser"})
 
     def _get_candles(self, exchange: str, token: str, timeframe: str, fallback_ltp: float) -> List[Dict]:
         """Fetch historical 7-day candles without holding _lock and stitch live 1s Angel One WS OHLCV."""
@@ -638,12 +1122,22 @@ class SmartAPILiveClient:
                     self.candles_cache[cache_key] = (fetch_ts, fetched, fetch_day_vol)
                     self._candle_fail_ts.pop(cache_key, None)
                     candles = [dict(c) for c in fetched]
+                    if exchange == "NSE" and tf == "5m":
+                        sym_name = self.token_to_eq.get(token, "")
+                        need_base = True
+                    else:
+                        sym_name = ""
+                        need_base = False
                 else:
+                    need_base = False
+                    sym_name = ""
                     self._candle_fail_ts[cache_key] = time.time()
                     cached = self.candles_cache.get(cache_key)
                     if cached:
                         candles = [dict(c) for c in cached[1]]
                         fetch_day_vol = int(cached[2]) if len(cached) > 2 else 0
+            if need_base and sym_name:
+                self._record_baseline_from_candles(sym_name, fetched, tf)
 
         cur_ltp = float(quote.get("ltp") or fallback_ltp or 0.0)
         if not candles:
@@ -707,21 +1201,33 @@ class SmartAPILiveClient:
                         cur["volume"] += int(mb.get("volume", 0))
                         cur["end_day_vol"] = max(cur["end_day_vol"], int(mb.get("last_vol", 0)))
 
+                nfo_lot = 1
+                if exchange == "NFO":
+                    if token == self.nifty_fut_token:
+                        nfo_lot = max(1, int(self.nifty_fut_lotsize or 65))
+                    else:
+                        opt_meta = self.token_to_opt.get(token)
+                        if opt_meta:
+                            nfo_lot = max(1, int(self.lotsize_by_name.get(opt_meta[0], 1) or 1))
+
                 for bt in sorted(agg.keys()):
                     wb = agg[bt]
                     end_dv = wb.pop("end_day_vol", 0)
+                    wb_vol = int(wb["volume"]) // nfo_lot if nfo_lot > 1 else int(wb["volume"])
                     if candles and bt < candles[-1]["time"]:
                         continue
                     if candles and bt == candles[-1]["time"]:
                         last = dict(candles[-1])
                         rest_v = int(last.get("volume", 0))
-                        delta_v = max(0, end_dv - fetch_day_vol) if fetch_day_vol > 0 and end_dv >= fetch_day_vol else 0
+                        raw_delta_v = max(0, end_dv - fetch_day_vol) if fetch_day_vol > 0 and end_dv >= fetch_day_vol else 0
+                        delta_v = raw_delta_v // nfo_lot if nfo_lot > 1 else raw_delta_v
                         last["high"] = max(float(last["high"]), wb["high"])
                         last["low"] = min(float(last["low"]), wb["low"])
                         last["close"] = wb["close"]
-                        last["volume"] = max(rest_v + delta_v, wb["volume"])
+                        last["volume"] = max(rest_v + delta_v, wb_vol)
                         candles[-1] = last
                     else:
+                        wb["volume"] = wb_vol
                         candles.append(wb)
 
                 # Ensure latest live tick reflects even before first 1m WS bucket opens if pre-aggregated
@@ -772,6 +1278,244 @@ class SmartAPILiveClient:
         self._enriched_cache[cache_key] = (sig, enriched)
         return enriched
 
+    def _load_nifty_oi_cache(self) -> None:
+        if not NIFTY_OI_CACHE_PATH.exists():
+            return
+        try:
+            payload = json.loads(NIFTY_OI_CACHE_PATH.read_text(encoding="utf-8"))
+            exp = str(payload.get("expiry", "") or "")
+            series = payload.get("series") or {}
+            saved_at = float(payload.get("saved_at", 0.0) or 0.0)
+            if not exp or not isinstance(series, dict):
+                return
+            now = time.time()
+            with self._lock:
+                for k, rows in series.items():
+                    parts = str(k).split("|")
+                    if len(parts) != 2:
+                        continue
+                    strike = int(parts[0])
+                    opt_t = parts[1]
+                    if isinstance(rows, list) and rows:
+                        self._nifty_opt_oi_hist[(exp, strike, opt_t)] = {int(r[0]): float(r[1]) for r in rows}
+                        self._nifty_opt_oi_fetched_ts[(exp, strike, opt_t)] = saved_at if (now - saved_at) < 43200.0 else 0.0
+        except Exception as exc:
+            logger.warning("Failed reading nifty_oi_cache: %s", exc)
+
+    def _save_nifty_oi_cache(self, exp: str) -> None:
+        if not exp:
+            return
+        with self._lock:
+            series: Dict[str, List] = {}
+            for (k_exp, st, ot), ts_map in self._nifty_opt_oi_hist.items():
+                if k_exp == exp and ts_map:
+                    series[f"{st}|{ot}"] = [[int(t), float(v)] for t, v in sorted(ts_map.items())]
+            payload = {"expiry": exp, "saved_at": time.time(), "series": series}
+        try:
+            NIFTY_OI_CACHE_PATH.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Failed saving nifty_oi_cache: %s", exc)
+
+    def _fetch_option_oi_rest(self, token: str, lookback_days: int = 7) -> Dict[int, float]:
+        if not self.smart_api or not token:
+            return {}
+        now = time.time()
+        if now < self._rate_limit_until or now < self._chart_priority_until:
+            return {}
+        out: Dict[int, float] = {}
+        with self._rest_rate_lock:
+            now_locked = time.time()
+            if now_locked < self._rate_limit_until or now_locked < self._chart_priority_until:
+                return {}
+            wait_gap = 0.48 - (now_locked - self._last_rest_ts)
+            if wait_gap > 0:
+                time.sleep(wait_gap)
+            self._last_rest_ts = time.time()
+            now_ist = datetime.now(IST)
+            try:
+                from_ist = (now_ist - timedelta(days=lookback_days)).replace(hour=9, minute=15, second=0, microsecond=0)
+                res = self.smart_api.getOIData({
+                    "exchange": "NFO",
+                    "symboltoken": str(token),
+                    "interval": "ONE_MINUTE",
+                    "fromdate": from_ist.strftime("%Y-%m-%d %H:%M"),
+                    "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
+                })
+                err_code = str((res or {}).get("errorcode", "") or "")
+                err_msg = str((res or {}).get("message", "") or "").lower()
+                if res and not res.get("status") and (err_code == "AB1021" or "too many" in err_msg or "access rate" in err_msg):
+                    self._rate_limit_until = time.time() + 4.0
+                    logger.warning("Rate limited on getOIData %s, backing off 4s", token)
+                    return {}
+                rows = (res or {}).get("data") or []
+                for r in rows:
+                    dt = datetime.fromisoformat(r["time"])
+                    out[int(dt.timestamp())] = float(r.get("oi", 0.0) or 0.0)
+            except Exception as exc:
+                msg_str = str(exc).lower()
+                if "access rate" in msg_str or "too many" in msg_str or "ab1021" in msg_str:
+                    self._rate_limit_until = time.time() + 4.0
+                logger.warning("getOIData failed for NFO:%s: %s", token, exc)
+        return out
+
+    def _nifty_oi_loader_loop(self) -> None:
+        """Background daemon fetching 1m historical OI for NIFTY 3-OTM candidate signal strikes."""
+        dirty_count = 0
+        last_exp = ""
+        while not self._stop_event.is_set():
+            now = time.time()
+            if now < self._chart_priority_until or now < self._rate_limit_until:
+                self._stop_event.wait(0.6)
+                continue
+
+            now_ist = datetime.now(IST)
+            market_open = _is_nse_market_open(now_ist)
+            ttl = 180.0 if market_open else 43200.0
+            with self._lock:
+                # Continuously capture live 1m 3-OTM NIFTY OI & keep moving strikes subscribed even when on Terminal 2
+                if market_open:
+                    nifty_ltp = float(self.quotes.get(INDEX_TOKENS["NIFTY 50"]["token"], {}).get("ltp", 0.0) or 0.0)
+                    if nifty_ltp > 0:
+                        oc_now = self._build_4col_option_chain("NIFTY", nifty_ltp)
+                        l_ce = float(oc_now.get("call_otm3_oi_sum", 0) or 0)
+                        l_pe = float(oc_now.get("put_otm3_oi_sum", 0) or 0)
+                        if l_ce > 0 or l_pe > 0:
+                            ts_1m = _align_ist_bar_ts(time.time(), "1m")
+                            self._live_nifty_otm3_oi[ts_1m] = (l_ce, l_pe)
+                        self._ensure_option_subscriptions(self._active_symbol)
+                exp = self.expiry_by_name.get("NIFTY", "")
+                targets = list(self._nifty_oi_targets)
+                next_pair = None
+                next_tok = ""
+                if exp:
+                    for st, ot in targets:
+                        key = (exp, int(st), ot)
+                        fetched_ts = self._nifty_opt_oi_fetched_ts.get(key, 0.0)
+                        if not fetched_ts or (now - fetched_ts) >= ttl:
+                            row = self.nfo_options.get(("NIFTY", float(st), ot))
+                            if row and row.get("token"):
+                                next_pair = (int(st), ot)
+                                next_tok = str(row["token"])
+                                break
+
+            if not next_pair or not next_tok:
+                if dirty_count > 0 and last_exp:
+                    self._save_nifty_oi_cache(last_exp)
+                    dirty_count = 0
+                self._stop_event.wait(1.5)
+                continue
+
+            data = self._fetch_option_oi_rest(next_tok, lookback_days=7)
+            if data:
+                with self._lock:
+                    self._nifty_opt_oi_hist[(exp, next_pair[0], next_pair[1])] = data
+                    self._nifty_opt_oi_fetched_ts[(exp, next_pair[0], next_pair[1])] = time.time()
+                dirty_count += 1
+                last_exp = exp
+                if dirty_count >= 6:
+                    self._save_nifty_oi_cache(exp)
+                    dirty_count = 0
+            else:
+                self._stop_event.wait(0.9)
+
+    def _build_nifty_oi_by_time(
+        self,
+        candles: List[Dict],
+        tf: str,
+        live_oc: Dict,
+    ) -> Tuple[Dict[int, Tuple[float, float]], Dict]:
+        """Build {candle_time: (ce_otm3_oi_sum, pe_otm3_oi_sum)} using cached historical OI + live WS OI."""
+        exp = self.expiry_by_name.get("NIFTY", "")
+        step_sec = TIMEFRAME_CONFIG[tf]["seconds"]
+        now_1m_ts = _align_ist_bar_ts(time.time(), "1m")
+        live_ce = float((live_oc or {}).get("call_otm3_oi_sum", 0) or 0)
+        live_pe = float((live_oc or {}).get("put_otm3_oi_sum", 0) or 0)
+        if live_ce > 0 or live_pe > 0:
+            self._live_nifty_otm3_oi[now_1m_ts] = (live_ce, live_pe)
+            if len(self._live_nifty_otm3_oi) > 1000:
+                oldest = sorted(self._live_nifty_otm3_oi.keys())[:200]
+                for k in oldest:
+                    self._live_nifty_otm3_oi.pop(k, None)
+
+        pairs = collect_candidate_pairs(candles)
+        if pairs:
+            self._nifty_oi_targets = pairs
+
+        loaded_pairs = 0
+        for st, ot in pairs:
+            if self._nifty_opt_oi_hist.get((exp, int(st), ot)):
+                loaded_pairs += 1
+        total_pairs = len(pairs)
+        oi_status = {
+            "loaded": loaded_pairs,
+            "total": total_pairs,
+            "ready": bool(total_pairs > 0 and loaded_pairs >= total_pairs),
+            "expiry": exp or "--",
+        }
+
+        oi_by_time: Dict[int, Tuple[float, float]] = {}
+        last_bar_t = int(candles[-1]["time"]) if candles else 0
+        for c in candles:
+            bar_t = int(c["time"])
+            close_min_ts = bar_t + max(0, step_sec - 60)
+            atm = int(round(float(c["close"]) / 50.0) * 50)
+            # 1) Exact timestamp match across all 3 CE + 3 PE historical contracts
+            ce_exact = 0.0
+            pe_exact = 0.0
+            ce_exact_ok = 0
+            pe_exact_ok = 0
+            for off in (50, 100, 150):
+                ce_map = self._nifty_opt_oi_hist.get((exp, atm + off, "CE"))
+                if ce_map:
+                    v = ce_map.get(close_min_ts)
+                    if v is not None:
+                        ce_exact += v
+                        ce_exact_ok += 1
+                pe_map = self._nifty_opt_oi_hist.get((exp, atm - off, "PE"))
+                if pe_map:
+                    v = pe_map.get(close_min_ts)
+                    if v is not None:
+                        pe_exact += v
+                        pe_exact_ok += 1
+            if ce_exact_ok == 3 and pe_exact_ok == 3:
+                oi_by_time[bar_t] = (ce_exact, pe_exact)
+                continue
+
+            # 2) Prefer exact real-time 1s WS Option Chain OI over 1m-stale REST fallback
+            if close_min_ts in self._live_nifty_otm3_oi:
+                oi_by_time[bar_t] = self._live_nifty_otm3_oi[close_min_ts]
+                continue
+            if bar_t == last_bar_t and (live_ce > 0 or live_pe > 0):
+                oi_by_time[bar_t] = (live_ce, live_pe)
+                continue
+
+            # 3) Fallback up to -2 min in historical OI if neither exact hist nor live WS exists
+            ce_sum = 0.0
+            pe_sum = 0.0
+            ce_ok = 0
+            pe_ok = 0
+            for off in (50, 100, 150):
+                ce_map = self._nifty_opt_oi_hist.get((exp, atm + off, "CE"))
+                if ce_map:
+                    for dt_s in (0, -60, -120):
+                        v = ce_map.get(close_min_ts + dt_s)
+                        if v is not None:
+                            ce_sum += v
+                            ce_ok += 1
+                            break
+                pe_map = self._nifty_opt_oi_hist.get((exp, atm - off, "PE"))
+                if pe_map:
+                    for dt_s in (0, -60, -120):
+                        v = pe_map.get(close_min_ts + dt_s)
+                        if v is not None:
+                            pe_sum += v
+                            pe_ok += 1
+                            break
+            if ce_ok == 3 and pe_ok == 3:
+                oi_by_time[bar_t] = (ce_sum, pe_sum)
+
+        return oi_by_time, oi_status
+
     def _build_4col_option_chain(self, symbol: str, spot_ltp: float, active_opt_type: str = "CE") -> Dict:
         """Build 4-column Option Chain (OTM 3 CE..ATM..OTM 3 PE) with 3-OTM Price & OI sums."""
         atm, ce_otm_strikes, pe_otm_strikes = self._get_atm_and_otm_strikes(symbol, spot_ltp)
@@ -805,6 +1549,7 @@ class SmartAPILiveClient:
                 rows.append({"type": label, "kind": "PE", "strike": s, "ltp": q["ltp"], "oi": q["oi"]})
 
         return {
+            "has_data": bool(rows),
             "symbol": symbol,
             "expiry": expiry,
             "lot_size": lot_size,
@@ -816,14 +1561,95 @@ class SmartAPILiveClient:
             "put_otm3_price_sum": round(pe_otm_price_sum, 2),
         }
 
+    def _eval_stock_otm3_oi(
+        self, symbol: str, spot_ltp: float, row_side: str
+    ) -> Tuple[bool, int, int, bool, List[str], List[str]]:
+        """Check 3-OTM Stock Option OI bias for a 9:15-matched stock and collect unseeded/unsubscribed tokens."""
+        atm, ce_otm, pe_otm = self._get_atm_and_otm_strikes(symbol, spot_ltp)
+        if atm is None:
+            return False, 0, 0, False, [], []
+        ce_oi = 0
+        pe_oi = 0
+        to_seed: List[str] = []
+        to_sub: List[str] = []
+        for s in ce_otm:
+            r = self.nfo_options.get((symbol, s, "CE"))
+            if r:
+                tok = str(r["token"])
+                ce_oi += int(self.quotes.get(tok, {}).get("oi", 0) or 0)
+                if tok not in self._seeded_nfo_tokens and tok not in self._seeding_in_flight:
+                    to_seed.append(tok)
+                if tok not in self._subscribed_tokens:
+                    to_sub.append(tok)
+        for s in pe_otm:
+            r = self.nfo_options.get((symbol, s, "PE"))
+            if r:
+                tok = str(r["token"])
+                pe_oi += int(self.quotes.get(tok, {}).get("oi", 0) or 0)
+                if tok not in self._seeded_nfo_tokens and tok not in self._seeding_in_flight:
+                    to_seed.append(tok)
+                if tok not in self._subscribed_tokens:
+                    to_sub.append(tok)
+        has_oi = (ce_oi > 0) or (pe_oi > 0)
+        if row_side == "loser":
+            oi_ok = has_oi and (ce_oi > pe_oi)
+        else:
+            oi_ok = has_oi and (pe_oi > ce_oi)
+        return oi_ok, ce_oi, pe_oi, True, to_seed, to_sub
+
+    def _ensure_nfo_tokens_seeded_and_subscribed(self, seed_tokens: List[str], sub_tokens: List[str]) -> None:
+        """Non-blocking seed (REST FULL in batches of 50) + live WS SNAP_QUOTE subscribe (capped at 950 total)."""
+        uniq_seed = list(dict.fromkeys(
+            t for t in seed_tokens if t and t not in self._seeded_nfo_tokens and t not in self._seeding_in_flight
+        ))
+        if uniq_seed:
+            self._seeding_in_flight.update(uniq_seed)
+            threading.Thread(target=self._seed_nfo_tokens_bg, args=(uniq_seed,), daemon=True).start()
+
+        if sub_tokens and self.sws and self._ws_open:
+            uniq_sub = list(dict.fromkeys(t for t in sub_tokens if t and t not in self._subscribed_tokens))
+            avail = max(0, 950 - len(self._subscribed_tokens))
+            sub_slice = uniq_sub[:avail]
+            if sub_slice:
+                try:
+                    self.sws.subscribe("opt_snap", SmartWebSocketV2.SNAP_QUOTE, [
+                        {"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": sub_slice}
+                    ])
+                    self._subscribed_tokens.update(sub_slice)
+                except Exception as exc:
+                    logger.warning("Matched stock option WS subscribe failed: %s", exc)
+
     def _attach_strategy_flags(self, items: List[Dict], row_side: str, tf: str) -> List[Dict]:
-        """Evaluate cached candles if present and attach star + 9:15 strategy metadata."""
+        """Evaluate cached candles or live 09:19 bars, attach ★ / ★★ (+3-OTM Option OI), pin to top, and renumber ranks 1..N."""
         now = time.time()
+        now_ist = datetime.now(IST)
+        today_iso = now_ist.date().isoformat()
+        win = _strategy_window_state(now_ist)
+        baselines_valid = self._baseline_date_iso == today_iso
+
         out = []
+        batch_seed: List[str] = []
+        batch_sub: List[str] = []
         for idx_rank, x in enumerate(items, 1):
             sym = x["symbol"]
-            strat_hit = self._strategy_cache.get((sym, tf, row_side))
-            strat = strat_hit[1] if strat_hit else None
+            if win == "waiting_919":
+                strat = {"matched": False, "side": row_side, "waiting_919": True, "reason": "Starts at 09:19 IST"}
+                out.append({"rank": idx_rank, **x, "star": False, "double_star": False, "stars": 0, "strategy": strat})
+                continue
+
+            strat = None
+            if win == "live_919" and baselines_valid and sym in self._prev_day_baselines:
+                tok = self.eq_tokens.get(sym, "")
+                live_bar = self._build_live_915_bar(tok, now_ist)
+                if live_bar:
+                    strat = evaluate_915_from_live_bar(self._prev_day_baselines[sym], live_bar, row_side)
+                    self._strategy_cache[(sym, "5m", row_side)] = (now, strat)
+                    if tf != "5m":
+                        self._strategy_cache[(sym, tf, row_side)] = (now, strat)
+
+            if strat is None:
+                strat_hit = self._strategy_cache.get((sym, tf, row_side))
+                strat = strat_hit[1] if strat_hit else None
             if strat is None:
                 tok = self.eq_tokens.get(sym, "")
                 cached = self.candles_cache.get(f"NSE:{tok}:{tf}")
@@ -832,12 +1658,45 @@ class SmartAPILiveClient:
                     self._strategy_cache[(sym, tf, row_side)] = (now, strat)
                 else:
                     strat = {"matched": False, "side": row_side, "pending": True}
-            out.append({"rank": idx_rank, **x, "star": bool(strat.get("matched")), "strategy": strat})
+
+            if strat.get("matched"):
+                oi_ok, ce_oi, pe_oi, has_fno, s_seed, s_sub = self._eval_stock_otm3_oi(
+                    sym, float(x.get("ltp", 0.0) or 0.0), row_side
+                )
+                stars = 2 if oi_ok else 1
+                strat_out = dict(strat)
+                strat_out["stars"] = stars
+                strat_out["double_star"] = (stars == 2)
+                strat_out["oi_confirmed"] = oi_ok
+                strat_out["has_fno"] = has_fno
+                strat_out["call_otm3_oi_sum"] = ce_oi
+                strat_out["put_otm3_oi_sum"] = pe_oi
+                batch_seed.extend(s_seed)
+                batch_sub.extend(s_sub)
+            else:
+                stars = 0
+                strat_out = strat
+
+            out.append({
+                "rank": idx_rank,
+                **x,
+                "star": stars >= 1,
+                "double_star": stars == 2,
+                "stars": stars,
+                "strategy": strat_out,
+            })
+
+        if batch_seed or batch_sub:
+            self._ensure_nfo_tokens_seeded_and_subscribed(batch_seed, batch_sub)
+
+        out.sort(key=lambda r: -int(r.get("stars", 0)))
+        for rank_num, r in enumerate(out, 1):
+            r["rank"] = rank_num
         return out
 
     def get_snapshot(
         self,
-        index_name: str = "Nifty 50",
+        index_name: str = "NIFTY F&O",
         symbol: str = "BEL",
         side: str = "gainer",
         spot_tf: str = "5m",
@@ -846,7 +1705,35 @@ class SmartAPILiveClient:
         opt_candle_type: str = "candles",
         spot_indicators: Optional[Iterable[str]] = None,
         opt_indicators: Optional[Iterable[str]] = None,
+        terminal: str = "all",
+        nifty_tf: str = "1m",
+        nifty_candle_type: str = "candles",
+        nifty_indicators: Optional[Iterable[str]] = None,
+        nifty_opt_tf: str = "1m",
+        nifty_opt_candle_type: str = "candles",
+        nifty_opt_indicators: Optional[Iterable[str]] = None,
+        nifty_view_dir: str = "auto",
+        nifty_view_target: float = 0.0,
     ) -> Dict:
+        term_norm = "1" if str(terminal) == "1" else ("2" if str(terminal) == "2" else "all")
+        need_t1 = term_norm in ("1", "all")
+        need_t2 = term_norm in ("2", "all")
+        n_tf = normalize_timeframe(nifty_tf)
+        n_ct = normalize_candle_type(nifty_candle_type)
+        no_tf = normalize_timeframe(nifty_opt_tf)
+        no_ct = normalize_candle_type(nifty_opt_candle_type)
+        nv_dir = "up" if str(nifty_view_dir).lower() == "up" else ("down" if str(nifty_view_dir).lower() == "down" else "auto")
+        try:
+            nv_tgt = float(nifty_view_target or 0.0)
+        except (TypeError, ValueError):
+            nv_tgt = 0.0
+        if nv_tgt < 0:
+            nv_tgt = 0.0
+        s_tf = normalize_timeframe(spot_tf)
+        o_tf = normalize_timeframe(opt_tf)
+        s_ct = normalize_candle_type(spot_candle_type)
+        o_ct = normalize_candle_type(opt_candle_type)
+
         with self._lock:
             self._active_symbol = symbol
             self._active_side = side
@@ -860,8 +1747,8 @@ class SmartAPILiveClient:
                 q = self.quotes[tok]
                 pool_items.append({"symbol": sym, "ltp": q["ltp"], "pct": q["pct"], "change": q["change"]})
 
-            gainers = sorted(pool_items, key=lambda x: x["pct"], reverse=True)[:10]
-            losers = sorted(pool_items, key=lambda x: x["pct"])[:10]
+            gainers = sorted(pool_items, key=lambda x: x["pct"], reverse=True)
+            losers = sorted(pool_items, key=lambda x: x["pct"])
 
             side_norm = "loser" if side == "loser" else "gainer"
             active_list = losers if side_norm == "loser" else gainers
@@ -870,72 +1757,310 @@ class SmartAPILiveClient:
 
             self._ensure_option_subscriptions(symbol)
 
-            s_tf = normalize_timeframe(spot_tf)
-            o_tf = normalize_timeframe(opt_tf)
-            s_ct = normalize_candle_type(spot_candle_type)
-            o_ct = normalize_candle_type(opt_candle_type)
+            nifty_tok = INDEX_TOKENS["NIFTY 50"]["token"]
+            nifty_q = dict(self.quotes.get(nifty_tok, {"ltp": 0.0, "change": 0.0, "pct": 0.0}))
 
-            eq_tok = self.eq_tokens.get(symbol, "")
-            eq_q = dict(self.quotes.get(eq_tok, {"ltp": 0.0, "change": 0.0, "pct": 0.0}))
-            atm, _, _ = self._get_atm_and_otm_strikes(symbol, eq_q["ltp"])
+            eq_tok = ""
+            eq_q = {"ltp": 0.0, "change": 0.0, "pct": 0.0}
+            atm = None
             opt_type = "PE" if side_norm == "loser" else "CE"
-            atm_opt_row = self.nfo_options.get((symbol, atm, opt_type), {}) if atm is not None else {}
-            atm_opt_tok = str(atm_opt_row.get("token", ""))
-            atm_opt_q = dict(self.quotes.get(atm_opt_tok, {"ltp": 0.0, "pct": 0.0}))
+            atm_opt_tok = ""
+            has_fno = False
+            atm_opt_q = {"ltp": 0.0, "pct": 0.0}
+            if need_t2:
+                eq_tok = self.eq_tokens.get(symbol, "")
+                eq_q = dict(self.quotes.get(eq_tok, {"ltp": 0.0, "change": 0.0, "pct": 0.0}))
+                atm, _, _ = self._get_atm_and_otm_strikes(symbol, eq_q["ltp"])
+                atm_opt_row = self.nfo_options.get((symbol, atm, opt_type), {}) if atm is not None else {}
+                atm_opt_tok = str(atm_opt_row.get("token", ""))
+                has_fno = (symbol in self.strikes_by_name) and bool(atm_opt_tok)
+                atm_opt_q = dict(self.quotes.get(atm_opt_tok, {"ltp": 0.0, "pct": 0.0})) if has_fno else {"ltp": 0.0, "pct": 0.0}
 
         # Fetch missing REST history WITHOUT holding self._lock so live WS ticks keep updating every millisecond
-        spot_candles = self._get_candles("NSE", eq_tok, s_tf, eq_q["ltp"])
-        atm_opt_candles = self._get_candles("NFO", atm_opt_tok, o_tf, atm_opt_q["ltp"]) if atm_opt_tok else spot_candles
+        nifty_candles = self._get_candles("NSE", nifty_tok, n_tf, nifty_q["ltp"]) if need_t1 else []
+        if need_t1 and self.nifty_fut_token and nifty_candles:
+            nifty_fut_candles = self._get_candles("NFO", self.nifty_fut_token, n_tf, nifty_q["ltp"])
+            if nifty_fut_candles:
+                vol_by_ts = {int(fc["time"]): int(fc.get("volume", 0)) for fc in nifty_fut_candles}
+                for c in nifty_candles:
+                    if int(c.get("volume", 0)) == 0:
+                        c["volume"] = vol_by_ts.get(int(c["time"]), 0)
+        spot_candles = self._get_candles("NSE", eq_tok, s_tf, eq_q["ltp"]) if need_t2 else []
+        atm_opt_candles = self._get_candles("NFO", atm_opt_tok, o_tf, atm_opt_q["ltp"]) if (need_t2 and has_fno) else []
 
         with self._lock:
-            eq_q = dict(self.quotes.get(eq_tok, eq_q))
-            atm_opt_q = dict(self.quotes.get(atm_opt_tok, atm_opt_q)) if atm_opt_tok else atm_opt_q
-            spot_inds = spot_indicators if spot_indicators is not None else ["ema9", "volume", "rsi14"]
-            spot_enriched = self._enrich_cached(f"NSE:{eq_tok}:{s_tf}", spot_candles, s_ct, spot_inds)
-            active_strategy = evaluate_915_strategy(spot_candles, side_norm)
-            self._strategy_cache[(symbol, s_tf, side_norm)] = (time.time(), active_strategy)
+            now_ist = datetime.now(IST)
+            win = _strategy_window_state(now_ist)
+            today_iso = now_ist.date().isoformat()
+            scan_tf = "5m"
 
-            # Queue background 9:15 scanner prioritizing the currently viewed side
-            ordered_scan = (
-                [(x["symbol"], self.eq_tokens.get(x["symbol"], ""), s_tf, side_norm) for x in active_list]
-                + [
-                    (x["symbol"], self.eq_tokens.get(x["symbol"], ""), s_tf, "gainer" if side_norm == "loser" else "loser")
-                    for x in (gainers if side_norm == "loser" else losers)
-                ]
-            )
-            self._strategy_targets = [t for t in ordered_scan if t[1]]
-
-            gainer_rows = self._attach_strategy_flags(gainers, "gainer", s_tf)
-            loser_rows = self._attach_strategy_flags(losers, "loser", s_tf)
-
-            opt_inds = opt_indicators if opt_indicators is not None else ["volume"]
-            atm_opt_enriched = self._enrich_cached(
-                f"NFO:{atm_opt_tok or eq_tok}:{o_tf}",
-                atm_opt_candles,
-                o_ct,
-                opt_inds,
-            )
-
-            # Both Option Chains in identical 4-col format (Type, Strike, LTP, OI + 3-OTM Sums)
-            stock_oc = self._build_4col_option_chain(symbol, eq_q["ltp"], active_opt_type=opt_type)
-            nifty_tok = INDEX_TOKENS["NIFTY 50"]["token"]
-            nifty_q = self.quotes.get(nifty_tok, {"ltp": 0.0, "change": 0.0, "pct": 0.0})
-            nifty_oc = self._build_4col_option_chain("NIFTY", nifty_q["ltp"], active_opt_type="CE")
+            # Queue background 9:15 scanner: deduplicated interleaved Top 30 active + opposite, then remaining
+            opp_list = gainers if side_norm == "loser" else losers
+            opp_side = "gainer" if side_norm == "loser" else "loser"
+            ordered_scan: List[Tuple[str, str, str, str]] = []
+            seen_scan: set[str] = set()
+            for i in range(30):
+                if i < len(active_list):
+                    sym_a = active_list[i]["symbol"]
+                    tok_a = self.eq_tokens.get(sym_a, "")
+                    if tok_a and sym_a not in seen_scan:
+                        seen_scan.add(sym_a)
+                        ordered_scan.append((sym_a, tok_a, scan_tf, side_norm))
+                if i < len(opp_list):
+                    sym_b = opp_list[i]["symbol"]
+                    tok_b = self.eq_tokens.get(sym_b, "")
+                    if tok_b and sym_b not in seen_scan:
+                        seen_scan.add(sym_b)
+                        ordered_scan.append((sym_b, tok_b, scan_tf, opp_side))
+            for x in active_list[30:]:
+                sym_a = x["symbol"]
+                tok_a = self.eq_tokens.get(sym_a, "")
+                if tok_a and sym_a not in seen_scan:
+                    seen_scan.add(sym_a)
+                    ordered_scan.append((sym_a, tok_a, scan_tf, side_norm))
+            for x in opp_list[30:]:
+                sym_b = x["symbol"]
+                tok_b = self.eq_tokens.get(sym_b, "")
+                if tok_b and sym_b not in seen_scan:
+                    seen_scan.add(sym_b)
+                    ordered_scan.append((sym_b, tok_b, scan_tf, opp_side))
+            self._strategy_targets = ordered_scan
 
             idx_hdr = []
             for name in ("NIFTY 50", "BANK NIFTY", "SENSEX"):
                 q = self.quotes.get(INDEX_TOKENS[name]["token"], {"ltp": 0.0, "change": 0.0, "pct": 0.0})
                 idx_hdr.append({"symbol": name, "ltp": q["ltp"], "change": q["change"], "pct": q["pct"]})
 
-            atm_display = atm if atm is not None else 0
+            nifty_index_payload = None
+            nifty_oc = None
+            n_opt_tok = ""
+            n_opt_atm = None
+            n_opt_type = "CE"
+            n_opt_side = "LONG"
+            n_opt_source = "oi_bias"
+            n_opt_q: Dict = {"ltp": 0.0, "change": 0.0, "pct": 0.0}
+            nifty_sigs = None
+            if need_t1:
+                nifty_q = dict(self.quotes.get(nifty_tok, nifty_q))
+                nifty_oc_live = self._build_4col_option_chain("NIFTY", nifty_q["ltp"], active_opt_type="CE")
+                nifty_inds = list(nifty_indicators) if nifty_indicators is not None else ["ema9", "volume"]
+                nifty_enriched = self._enrich_cached(f"NSE:{nifty_tok}:{n_tf}", nifty_candles, n_ct, nifty_inds)
+
+                oi_by_time, oi_status = self._build_nifty_oi_by_time(nifty_candles, n_tf, nifty_oc_live)
+                last_nc = nifty_candles[-1] if nifty_candles else {}
+                sig_cache_key = (
+                    len(nifty_candles),
+                    last_nc.get("time"),
+                    last_nc.get("open"),
+                    last_nc.get("high"),
+                    last_nc.get("low"),
+                    last_nc.get("close"),
+                    last_nc.get("volume"),
+                    oi_status.get("loaded"),
+                    oi_status.get("total"),
+                    nifty_oc_live.get("call_otm3_oi_sum"),
+                    nifty_oc_live.get("put_otm3_oi_sum"),
+                    nv_dir,
+                    round(nv_tgt, 2),
+                )
+                hit_sig = self._nifty_sig_cache.get(n_tf)
+                if hit_sig and hit_sig[0] == sig_cache_key:
+                    nifty_sigs = hit_sig[1]
+                else:
+                    nifty_sigs = evaluate_nifty_ema9_oi_signals(
+                        nifty_candles,
+                        oi_by_time,
+                        timeframe=n_tf,
+                        is_market_open=_is_nse_market_open(now_ist),
+                        oi_status=oi_status,
+                        view_dir=nv_dir,
+                        view_target=(nv_tgt if nv_tgt > 0 else None),
+                    )
+                    self._nifty_sig_cache[n_tf] = (sig_cache_key, nifty_sigs)
+
+                # Resolve dynamic Nifty ATM Option (View UP -> CE, View DOWN -> PE, else auto)
+                if nv_dir == "up":
+                    n_opt_side = "LONG"
+                    n_opt_source = "active" if nifty_sigs.get("active_trade") else ("forming" if nifty_sigs.get("forming_signal") else "view_up")
+                    n_opt_ref_spot = float(nifty_sigs["active_trade"]["entry"]) if nifty_sigs.get("active_trade") else float(nifty_q["ltp"])
+                elif nv_dir == "down":
+                    n_opt_side = "SHORT"
+                    n_opt_source = "active" if nifty_sigs.get("active_trade") else ("forming" if nifty_sigs.get("forming_signal") else "view_down")
+                    n_opt_ref_spot = float(nifty_sigs["active_trade"]["entry"]) if nifty_sigs.get("active_trade") else float(nifty_q["ltp"])
+                elif nifty_sigs.get("active_trade"):
+                    n_opt_side = nifty_sigs["active_trade"]["side"]
+                    n_opt_source = "active"
+                    n_opt_ref_spot = float(nifty_sigs["active_trade"]["entry"])
+                elif nifty_sigs.get("forming_signal"):
+                    n_opt_side = nifty_sigs["forming_signal"]["side"]
+                    n_opt_source = "forming"
+                    n_opt_ref_spot = float(nifty_q["ltp"])
+                elif nifty_sigs.get("latest_signal"):
+                    n_opt_side = nifty_sigs["latest_signal"]["side"]
+                    n_opt_source = "latest"
+                    n_opt_ref_spot = float(nifty_q["ltp"])
+                else:
+                    n_opt_side = "SHORT" if nifty_oc_live["call_otm3_oi_sum"] > nifty_oc_live["put_otm3_oi_sum"] else "LONG"
+                    n_opt_source = "oi_bias"
+                    n_opt_ref_spot = float(nifty_q["ltp"])
+
+                n_opt_type = "CE" if n_opt_side == "LONG" else "PE"
+                n_opt_atm, _, _ = self._get_atm_and_otm_strikes("NIFTY", n_opt_ref_spot)
+                n_opt_row = self.nfo_options.get(("NIFTY", n_opt_atm, n_opt_type), {}) if n_opt_atm is not None else {}
+                n_opt_tok = str(n_opt_row.get("token", ""))
+                n_opt_q = dict(self.quotes.get(n_opt_tok, {"ltp": 0.0, "change": 0.0, "pct": 0.0})) if n_opt_tok else n_opt_q
+
+                if n_opt_tok and n_opt_tok not in self._subscribed_tokens and self.sws and self._ws_open:
+                    try:
+                        self.sws.subscribe("opt_snap", SmartWebSocketV2.SNAP_QUOTE, [
+                            {"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": [n_opt_tok]}
+                        ])
+                        self._subscribed_tokens.add(n_opt_tok)
+                    except Exception as exc:
+                        logger.warning("Nifty ATM option WS subscribe failed: %s", exc)
+                if n_opt_tok and n_opt_tok not in self._seeded_nfo_tokens and n_opt_tok not in self._seeding_in_flight:
+                    self._seeding_in_flight.add(n_opt_tok)
+                    threading.Thread(target=self._seed_nfo_tokens_bg, args=([n_opt_tok],), daemon=True).start()
+
+                nifty_index_payload = {
+                    "symbol": "NIFTY 50",
+                    "ltp": nifty_q["ltp"],
+                    "change": nifty_q["change"],
+                    "pct": nifty_q["pct"],
+                    "timeframe": n_tf,
+                    "candle_type": n_ct,
+                    "chart": nifty_enriched,
+                    "signals": nifty_sigs,
+                }
+                nifty_oc = self._build_4col_option_chain("NIFTY", nifty_q["ltp"], active_opt_type=n_opt_type)
+
+        # Fetch Nifty ATM Option candles OUTSIDE self._lock so WS ticks keep flowing
+        nifty_atm_option_payload = None
+        if need_t1:
+            nifty_opt_candles = self._get_candles("NFO", n_opt_tok, no_tf, n_opt_q.get("ltp", 0.0)) if n_opt_tok else []
+            with self._lock:
+                n_opt_q = dict(self.quotes.get(n_opt_tok, n_opt_q)) if n_opt_tok else n_opt_q
+                no_inds = list(nifty_opt_indicators) if nifty_opt_indicators is not None else ["ema9", "volume"]
+                nifty_opt_enriched = (
+                    self._enrich_cached(f"NFO:{n_opt_tok}:{no_tf}", nifty_opt_candles, no_ct, no_inds)
+                    if (n_opt_tok and nifty_opt_candles)
+                    else {"candles": [], "volume": [], "latest": {}}
+                )
+                n_contract_label = (
+                    f"NIFTY {int(n_opt_atm) if n_opt_atm == int(n_opt_atm) else n_opt_atm:,} {n_opt_type}"
+                    if n_opt_atm is not None else "No Data"
+                )
+                nifty_atm_option_payload = {
+                    "has_data": bool(n_opt_tok and nifty_opt_candles),
+                    "symbol": "NIFTY",
+                    "contract_name": n_contract_label,
+                    "expiry": self.expiry_by_name.get("NIFTY", "--"),
+                    "option_type": n_opt_type,
+                    "signal_side": n_opt_side,
+                    "signal_source": n_opt_source,
+                    "strike": n_opt_atm or 0,
+                    "ltp": n_opt_q.get("ltp", 0.0),
+                    "change": n_opt_q.get("change", 0.0),
+                    "pct": n_opt_q.get("pct", 0.0),
+                    "timeframe": no_tf,
+                    "candle_type": no_ct,
+                    "chart": nifty_opt_enriched,
+                }
+
+        with self._lock:
+            if term_norm == "1":
+                return {
+                    "timestamp": int(time.time()),
+                    "mode": "live",
+                    "mode_label": "ANGEL ONE SMARTAPI LIVE",
+                    "terminal": "1",
+                    "indices_header": idx_hdr,
+                    "available_indices": INDEX_ORDER,
+                    "available_indices_meta": INDEX_META,
+                    "selected_index": idx,
+                    "selected_side": side_norm,
+                    "nifty_index": nifty_index_payload,
+                    "nifty_atm_option": nifty_atm_option_payload,
+                    "nifty_option_chain": nifty_oc,
+                }
+
+            eq_q = dict(self.quotes.get(eq_tok, eq_q))
+            atm_opt_q = dict(self.quotes.get(atm_opt_tok, atm_opt_q)) if has_fno else {"ltp": 0.0, "pct": 0.0}
+            spot_inds = spot_indicators if spot_indicators is not None else ["ema9", "volume", "rsi14"]
+            spot_enriched = self._enrich_cached(f"NSE:{eq_tok}:{s_tf}", spot_candles, s_ct, spot_inds)
+
+            if win == "waiting_919":
+                active_strategy = {"matched": False, "side": side_norm, "waiting_919": True, "reason": "Starts at 09:19 IST"}
+            elif win == "live_919" and self._baseline_date_iso == today_iso and symbol in self._prev_day_baselines:
+                live_bar = self._build_live_915_bar(eq_tok, now_ist)
+                if live_bar:
+                    active_strategy = evaluate_915_from_live_bar(self._prev_day_baselines[symbol], live_bar, side_norm)
+                    self._strategy_cache[(symbol, scan_tf, side_norm)] = (time.time(), active_strategy)
+                else:
+                    active_strategy = evaluate_915_strategy(spot_candles, side_norm)
+                    self._strategy_cache[(symbol, s_tf, side_norm)] = (time.time(), active_strategy)
+            else:
+                if s_tf == "5m" and spot_candles:
+                    strat_g = evaluate_915_strategy(spot_candles, "gainer")
+                    strat_l = evaluate_915_strategy(spot_candles, "loser")
+                    now_s = time.time()
+                    self._strategy_cache[(symbol, "5m", "gainer")] = (now_s, strat_g)
+                    self._strategy_cache[(symbol, "5m", "loser")] = (now_s, strat_l)
+                    if strat_g.get("first_date") or strat_l.get("first_date"):
+                        self._strategy_dirty_count += 1
+                    active_strategy = strat_l if side_norm == "loser" else strat_g
+                else:
+                    cached_5m = self._strategy_cache.get((symbol, "5m", side_norm))
+                    active_strategy = cached_5m[1] if cached_5m else evaluate_915_strategy(spot_candles, side_norm)
+
+            gainer_rows = self._attach_strategy_flags(gainers, "gainer", scan_tf)
+            loser_rows = self._attach_strategy_flags(losers, "loser", scan_tf)
+            scanned_cnt = sum(
+                1 for x in gainers
+                if (x["symbol"], scan_tf, side_norm) in self._strategy_cache
+            )
+            scan_progress = {"scanned": scanned_cnt, "total": len(gainers)}
+
+            opt_inds = opt_indicators if opt_indicators is not None else ["volume"]
+            if has_fno:
+                atm_opt_enriched = self._enrich_cached(
+                    f"NFO:{atm_opt_tok}:{o_tf}",
+                    atm_opt_candles,
+                    o_ct,
+                    opt_inds,
+                )
+            else:
+                atm_opt_enriched = {"candles": [], "volume": [], "latest": {}}
+
+            stock_oc = self._build_4col_option_chain(symbol, eq_q["ltp"], active_opt_type=opt_type)
+
+            active_strategy = dict(active_strategy)
+            if active_strategy.get("matched"):
+                ce_oi = int(stock_oc.get("call_otm3_oi_sum", 0) or 0)
+                pe_oi = int(stock_oc.get("put_otm3_oi_sum", 0) or 0)
+                has_oc_oi = bool(stock_oc.get("has_data")) and ((ce_oi > 0) or (pe_oi > 0))
+                oi_ok = has_oc_oi and ((ce_oi > pe_oi) if side_norm == "loser" else (pe_oi > ce_oi))
+                active_strategy["stars"] = 2 if oi_ok else 1
+                active_strategy["double_star"] = oi_ok
+                active_strategy["oi_confirmed"] = oi_ok
+                active_strategy["has_fno"] = bool(stock_oc.get("has_data"))
+                active_strategy["call_otm3_oi_sum"] = ce_oi
+                active_strategy["put_otm3_oi_sum"] = pe_oi
+            else:
+                active_strategy["stars"] = 0
+                active_strategy["double_star"] = False
+                active_strategy["oi_confirmed"] = False
+
+            atm_display = atm if (has_fno and atm is not None) else 0
             contract_label = (
                 f"{symbol} {int(atm_display) if atm_display == int(atm_display) else atm_display:,} {opt_type}"
-                if atm_opt_tok else f"{symbol} (No NFO Option)"
+                if has_fno else "No Data"
             )
-            return {
+            payload = {
                 "timestamp": int(time.time()),
                 "mode": "live",
                 "mode_label": "ANGEL ONE SMARTAPI LIVE",
+                "terminal": term_norm,
                 "indices_header": idx_hdr,
                 "available_indices": INDEX_ORDER,
                 "available_indices_meta": INDEX_META,
@@ -944,6 +2069,7 @@ class SmartAPILiveClient:
                 "selected_symbol": symbol,
                 "gainers": gainer_rows,
                 "losers": loser_rows,
+                "scan_progress": scan_progress,
                 "stock_spot": {
                     "symbol": symbol,
                     "ltp": eq_q["ltp"],
@@ -955,6 +2081,7 @@ class SmartAPILiveClient:
                     "strategy": active_strategy,
                 },
                 "stock_atm_option": {
+                    "has_data": has_fno,
                     "symbol": symbol,
                     "contract_name": contract_label,
                     "option_type": opt_type,
@@ -967,5 +2094,9 @@ class SmartAPILiveClient:
                     "chart": atm_opt_enriched,
                 },
                 "stock_option_chain": stock_oc,
-                "nifty_option_chain": nifty_oc,
             }
+            if need_t1:
+                payload["nifty_index"] = nifty_index_payload
+                payload["nifty_atm_option"] = nifty_atm_option_payload
+                payload["nifty_option_chain"] = nifty_oc
+            return payload

@@ -52,6 +52,15 @@ class MarketEngine:
         opt_candle_type: str = "candles",
         spot_indicators: list[str] | None = None,
         opt_indicators: list[str] | None = None,
+        terminal: str = "all",
+        nifty_tf: str = "1m",
+        nifty_candle_type: str = "candles",
+        nifty_indicators: list[str] | None = None,
+        nifty_opt_tf: str = "1m",
+        nifty_opt_candle_type: str = "candles",
+        nifty_opt_indicators: list[str] | None = None,
+        nifty_view_dir: str = "auto",
+        nifty_view_target: float = 0.0,
     ) -> Dict:
         kwargs = {
             "index_name": index_name,
@@ -63,6 +72,15 @@ class MarketEngine:
             "opt_candle_type": opt_candle_type,
             "spot_indicators": spot_indicators,
             "opt_indicators": opt_indicators,
+            "terminal": terminal,
+            "nifty_tf": nifty_tf,
+            "nifty_candle_type": nifty_candle_type,
+            "nifty_indicators": nifty_indicators,
+            "nifty_opt_tf": nifty_opt_tf,
+            "nifty_opt_candle_type": nifty_opt_candle_type,
+            "nifty_opt_indicators": nifty_opt_indicators,
+            "nifty_view_dir": nifty_view_dir,
+            "nifty_view_target": nifty_view_target,
         }
         if self.active_mode == "live":
             snap = self.live_client.get_snapshot(**kwargs)

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TradeWithRony — Angel One SmartAPI Live Terminal</title>
   <link rel="stylesheet" href="/static/vendor/bootstrap.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=23" />
+  <link rel="stylesheet" href="/static/styles.css?v=35" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -32,6 +32,15 @@
         </div>
       </div>
 
+      <nav class="terminal-switcher" aria-label="Terminal Switcher">
+        <a href="/?terminal=1" class="term-tab active" id="btn-term-1" data-terminal="1" title="Terminal 1: Nifty 50 Index Chart &amp; Nifty Option Chain (Ctrl+Click for new tab)">
+          <span class="term-badge">T1</span> Nifty Index
+        </a>
+        <a href="/?terminal=2" class="term-tab" id="btn-term-2" data-terminal="2" title="Terminal 2: Gainers/Losers, Stock Spot, ATM Option &amp; Stock Option Chain (Ctrl+Click for new tab)">
+          <span class="term-badge">T2</span> Stocks &amp; Options
+        </a>
+      </nav>
+
       <div class="header-controls">
         <span class="live-badge" id="live-badge" title="WebSocket 1s refresh status">
           <span class="live-dot"></span>
@@ -41,17 +50,195 @@
       </div>
     </header>
 
-    <!-- MAIN WORKSPACE: BOOTSTRAP RESPONSIVE GRID (ALL SCREENS & ZOOM LEVELS) -->
-    <main class="row g-2 main-workspace-bs flex-grow-1">
+    <!-- TERMINAL 1: NIFTY 50 INDEX CHART + NIFTY OPTION CHAIN -->
+    <section class="row g-2 main-workspace-bs flex-grow-1" id="terminal-1-view">
+      <!-- LEFT: NIFTY 50 INDEX LIVE CHART -->
+      <div class="col-12 col-xl-8 d-flex">
+        <section class="card panel-card chart-panel-card t1-chart-card w-100" id="nifty-panel">
+          <div class="chart-header-bar">
+            <div class="chart-title-block">
+              <div class="panel-title">NIFTY 50 Index</div>
+              <div class="panel-sub" id="nifty-subtitle">--</div>
+            </div>
+            <div class="chart-toolbar" data-chart="nifty">
+              <select class="tv-select" id="nifty-tf" title="Timeframe">
+                <option value="1m" selected>1m</option>
+                <option value="3m">3m</option>
+                <option value="5m">5m</option>
+                <option value="10m">10m</option>
+                <option value="15m">15m</option>
+                <option value="30m">30m</option>
+                <option value="1H">1H</option>
+                <option value="1D">1D</option>
+              </select>
+              <select class="tv-select" id="nifty-ct" title="Candle Type">
+                <option value="candles" selected>Candles</option>
+                <option value="hollow">Hollow</option>
+                <option value="heikin_ashi">Heikin Ashi</option>
+                <option value="bars">Bars</option>
+                <option value="line">Line</option>
+                <option value="area">Area</option>
+              </select>
+              <div class="ind-dropdown-wrap">
+                <button class="tv-btn" id="nifty-ind-btn" type="button">fx Indicators &#9662;</button>
+                <div class="ind-menu hidden" id="nifty-ind-menu"></div>
+              </div>
+              <div class="ind-dropdown-wrap">
+                <button class="tv-btn active" id="nifty-sig-btn" type="button" title="9 EMA + Vol + 3-OTM OI Signals">&#9889; Signal &#9662;</button>
+                <div class="ind-menu sig-menu hidden" id="nifty-sig-menu"></div>
+              </div>
+              <div class="ind-dropdown-wrap">
+                <button class="tv-btn" id="nifty-draw-btn" type="button" title="Chart Drawing Tools">&#9998; Draw &#9662;</button>
+                <div class="ind-menu draw-menu hidden" id="nifty-draw-menu"></div>
+              </div>
+              <button class="draw-mode-pill hidden" id="nifty-draw-mode" type="button" title="Click or press Esc to cancel"></button>
+              <button class="tv-btn tv-btn-clear hidden" id="nifty-draw-clear" type="button" title="Clear chart drawings"></button>
+              <button class="tv-btn tv-btn-hd" id="nifty-expand-btn" type="button" title="Toggle Full HD Chart">&#x26F6; HD</button>
+            </div>
+          </div>
+          <div class="nifty-view-bar" id="nifty-view-bar">
+            <span class="nifty-view-lbl">My View:</span>
+            <select class="tv-select nifty-view-select" id="nifty-view-dir" title="Select directional bias">
+              <option value="auto" selected>Both (Auto)</option>
+              <option value="up">&#9650; UP (Long Only)</option>
+              <option value="down">&#9660; DOWN (Short Only)</option>
+            </select>
+            <input
+              type="number"
+              step="5"
+              min="0"
+              class="nifty-view-input"
+              id="nifty-view-target"
+              placeholder="Target Price (e.g. 25950)"
+              title="Nifty price target — auto-detects UP if above LTP or DOWN if below LTP"
+            />
+            <button type="button" class="tv-btn nifty-view-apply" id="btn-nifty-view-apply">Set View</button>
+            <button type="button" class="tv-btn tv-btn-clear hidden" id="btn-nifty-view-clear" title="Clear Nifty View">&#10005; Reset</button>
+            <span class="nifty-view-status" id="nifty-view-status">All Signals (Long &amp; Short)</span>
+          </div>
+          <div class="ohlc-hud" id="nifty-ohlc"></div>
+          <div class="indicator-legend-row">
+            <div class="indicator-legend" id="nifty-legend"></div>
+            <button type="button" class="strategy-pill unmatched hidden" id="nifty-signal-badge" title="Click to jump to latest signal"></button>
+          </div>
+          <div class="chart-stack-wrap t1-chart-stack">
+            <div class="chart-box price-box" id="nifty-chart">
+              <button class="chart-latest-btn hidden" id="nifty-latest-btn" type="button" title="Jump to latest candle">&#8634; Latest</button>
+            </div>
+            <div class="rsi-pane-wrap hidden" id="nifty-rsi-wrap">
+              <span class="rsi-badge" id="nifty-rsi-badge">RSI(14): --</span>
+              <div class="chart-box rsi-box" id="nifty-rsi-chart"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT: NIFTY OPTION CHAIN + DYNAMIC NIFTY ATM CALL / PUT CHART -->
+      <div class="col-12 col-xl-4 d-flex flex-column gap-2 t1-right-col">
+        <section class="card panel-card oc-card t1-oc-card w-100">
+          <div class="panel-head-inline">
+            <div class="oc-title-group">
+              <div class="panel-title">Nifty Option Chain</div>
+              <div class="panel-sub-muted" id="nifty-oc-subtitle">--</div>
+            </div>
+            <div class="oi-unit-toggle" data-oi-toggle="1">
+              <button type="button" class="oi-unit-btn active" data-unit="lakhs">OI: Lakhs</button>
+              <button type="button" class="oi-unit-btn" data-unit="lots">Lots</button>
+            </div>
+          </div>
+          <div class="table-responsive oc-table-wrap">
+            <table class="table table-sm table-borderless align-middle mb-0 oc-table stock-simple-oc">
+              <thead>
+                <tr>
+                  <th>Type</th>
+                  <th class="text-right">Strike</th>
+                  <th class="text-right">LTP</th>
+                  <th class="text-right">OI</th>
+                </tr>
+              </thead>
+              <tbody id="nifty-oc-body"></tbody>
+            </table>
+          </div>
+          <div class="stock-oc-sum" id="nifty-oc-sum">
+            3 OTM Price Sum: Call -- | Put -- &bull; OI Sum: Call -- | Put --
+          </div>
+        </section>
+
+        <section class="card panel-card chart-panel-card t1-opt-card w-100" id="nifty-opt-panel">
+          <div class="chart-header-bar">
+            <div class="chart-title-block">
+              <div class="panel-title-row">
+                <span class="panel-title" id="nifty-opt-title">Nifty ATM Call (CE)</span>
+                <div class="rule-pills">
+                  <span class="rule-pill active-ce" id="pill-nifty-ce">Long &rarr; Call</span>
+                  <span class="rule-pill" id="pill-nifty-pe">Short &rarr; Put</span>
+                </div>
+              </div>
+              <div class="panel-sub" id="nifty-opt-subtitle">--</div>
+            </div>
+            <div class="chart-toolbar" data-chart="nifty-opt">
+              <select class="tv-select" id="nifty-opt-tf" title="Timeframe">
+                <option value="1m" selected>1m</option>
+                <option value="3m">3m</option>
+                <option value="5m">5m</option>
+                <option value="10m">10m</option>
+                <option value="15m">15m</option>
+                <option value="30m">30m</option>
+                <option value="1H">1H</option>
+                <option value="1D">1D</option>
+              </select>
+              <select class="tv-select" id="nifty-opt-ct" title="Candle Type">
+                <option value="candles" selected>Candles</option>
+                <option value="hollow">Hollow</option>
+                <option value="heikin_ashi">Heikin Ashi</option>
+                <option value="bars">Bars</option>
+                <option value="line">Line</option>
+                <option value="area">Area</option>
+              </select>
+              <div class="ind-dropdown-wrap">
+                <button class="tv-btn" id="nifty-opt-ind-btn" type="button">fx Indicators &#9662;</button>
+                <div class="ind-menu hidden" id="nifty-opt-ind-menu"></div>
+              </div>
+              <div class="ind-dropdown-wrap">
+                <button class="tv-btn" id="nifty-opt-draw-btn" type="button" title="Chart Drawing Tools">&#9998; Draw &#9662;</button>
+                <div class="ind-menu draw-menu hidden" id="nifty-opt-draw-menu"></div>
+              </div>
+              <button class="draw-mode-pill hidden" id="nifty-opt-draw-mode" type="button" title="Click or press Esc to cancel"></button>
+              <button class="tv-btn tv-btn-clear hidden" id="nifty-opt-draw-clear" type="button" title="Clear chart drawings"></button>
+              <button class="tv-btn tv-btn-hd" id="nifty-opt-expand-btn" type="button" title="Toggle Full HD Chart">&#x26F6; HD</button>
+            </div>
+          </div>
+          <div class="ohlc-hud" id="nifty-opt-ohlc"></div>
+          <div class="indicator-legend" id="nifty-opt-legend"></div>
+          <div class="chart-stack-wrap t1-opt-chart-stack">
+            <div class="chart-box price-box" id="nifty-opt-chart">
+              <button class="chart-latest-btn hidden" id="nifty-opt-latest-btn" type="button" title="Jump to latest candle">&#8634; Latest</button>
+              <div class="chart-no-data hidden" id="nifty-opt-no-data">
+                <div class="chart-no-data-title">No Data</div>
+                <div class="chart-no-data-sub">Waiting for NIFTY ATM Option</div>
+              </div>
+            </div>
+            <div class="rsi-pane-wrap hidden" id="nifty-opt-rsi-wrap">
+              <span class="rsi-badge" id="nifty-opt-rsi-badge">RSI(14): --</span>
+              <div class="chart-box rsi-box" id="nifty-opt-rsi-chart"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TERMINAL 2: STOCK GAINERS/LOSERS + SPOT + ATM CALL/PUT + STOCK OPTION CHAIN -->
+    <main class="row g-2 main-workspace-bs flex-grow-1 hidden" id="terminal-2-view">
       <!-- LEFT SIDEBAR: TOP 10 GAINER / TOP 10 LOSER -->
       <div class="col-12 col-xl-3 d-flex" id="sidebar-col">
         <aside class="sidebar card w-100">
           <div class="side-tabs">
-            <button class="side-tab tab-gainer active" id="tab-gainer" type="button">TOP 10 GAINER</button>
-            <button class="side-tab tab-loser" id="tab-loser" type="button">TOP 10 LOSER</button>
+            <button class="side-tab tab-gainer active" id="tab-gainer" type="button">ALL GAINER</button>
+            <button class="side-tab tab-loser" id="tab-loser" type="button">ALL LOSER</button>
           </div>
           <div class="hover-hint-bar">
-            <span class="hover-dot"></span> Hover to open &bull; <span class="hint-star">&#9733;</span> 9:15 9EMA + High Vol
+            <span class="hover-dot"></span> Click to open &bull; <span class="hint-star">&#9733;</span> 9:15 &bull; <span class="hint-star-double">&#9733;&#9733;</span> + Opt OI
+            <span id="scan-progress-pill" class="scan-progress-pill hidden"></span>
           </div>
           <div class="stock-table-head">
             <span>#</span>
@@ -75,7 +262,7 @@
               type="text"
               id="index-search-input"
               class="index-search-input"
-              placeholder="Search all 41 indices (Nifty, Bank, IT, Auto, Pharma, Defence, Midcap, All F&amp;O)..."
+              placeholder="Select index (NIFTY F&amp;O, NIFTY500 MOMENTUM 50)..."
               autocomplete="off"
             />
             <button type="button" id="index-clear-btn" class="index-clear-btn hidden" title="Clear search">&times;</button>
@@ -84,7 +271,7 @@
           </div>
           <div class="active-index-chip" id="active-index-chip">
             <span class="active-idx-label">Active:</span>
-            <strong id="active-index-name">Nifty 50</strong>
+            <strong id="active-index-name">NIFTY F&amp;O</strong>
             <span class="active-index-count" id="active-index-count"></span>
           </div>
         </div>
@@ -203,6 +390,10 @@
             <div class="chart-stack-wrap">
               <div class="chart-box price-box" id="atm-option-chart">
                 <button class="chart-latest-btn hidden" id="opt-latest-btn" type="button" title="Jump to latest candle">&#8634; Latest</button>
+                <div class="chart-no-data hidden" id="opt-no-data">
+                  <div class="chart-no-data-title">No Data</div>
+                  <div class="chart-no-data-sub">Non-F&amp;O Stock (Spot Only)</div>
+                </div>
               </div>
               <div class="rsi-pane-wrap hidden" id="opt-rsi-wrap">
                 <span class="rsi-badge" id="opt-rsi-badge">RSI(14): --</span>
@@ -213,10 +404,9 @@
           </div>
         </div>
 
-        <!-- BOTTOM 2-COLUMN BOOTSTRAP OPTION CHAINS ROW -->
+        <!-- BOTTOM ROW: STOCK OPTION CHAIN (FULL WIDTH — NIFTY OPTION CHAIN MOVED TO TERMINAL 1) -->
         <div class="row g-2 option-chains-row-bs">
-          <!-- BOTTOM LEFT: STOCK OPTION CHAIN (Large Readable Typography + Bootstrap Table) -->
-          <div class="col-12 col-lg-6 d-flex">
+          <div class="col-12 d-flex">
             <section class="card panel-card oc-card w-100">
               <div class="panel-head-inline">
                 <div class="oc-title-group">
@@ -242,38 +432,6 @@
                 </table>
               </div>
               <div class="stock-oc-sum" id="stock-oc-sum">
-                3 OTM Price Sum: Call -- | Put -- &bull; OI Sum: Call -- | Put --
-              </div>
-            </section>
-          </div>
-
-          <!-- BOTTOM RIGHT: NIFTY OPTION CHAIN (Large Readable Typography + Bootstrap Table) -->
-          <div class="col-12 col-lg-6 d-flex">
-            <section class="card panel-card oc-card w-100">
-              <div class="panel-head-inline">
-                <div class="oc-title-group">
-                  <div class="panel-title">Nifty Option Chain</div>
-                  <div class="panel-sub-muted" id="nifty-oc-subtitle">--</div>
-                </div>
-                <div class="oi-unit-toggle" data-oi-toggle="1">
-                  <button type="button" class="oi-unit-btn active" data-unit="lakhs">OI: Lakhs</button>
-                  <button type="button" class="oi-unit-btn" data-unit="lots">Lots</button>
-                </div>
-              </div>
-              <div class="table-responsive oc-table-wrap">
-                <table class="table table-sm table-borderless align-middle mb-0 oc-table stock-simple-oc">
-                  <thead>
-                    <tr>
-                      <th>Type</th>
-                      <th class="text-right">Strike</th>
-                      <th class="text-right">LTP</th>
-                      <th class="text-right">OI</th>
-                    </tr>
-                  </thead>
-                  <tbody id="nifty-oc-body"></tbody>
-                </table>
-              </div>
-              <div class="stock-oc-sum" id="nifty-oc-sum">
                 3 OTM Price Sum: Call -- | Put -- &bull; OI Sum: Call -- | Put --
               </div>
             </section>
@@ -329,6 +487,7 @@
 
   <script src="/static/vendor/bootstrap.bundle.min.js"></script>
   <script src="/static/drawings.js?v=3"></script>
-  <script src="/static/app.js?v=23"></script>
+  <script src="/static/nifty_signals.js?v=3"></script>
+  <script src="/static/app.js?v=38"></script>
 </body>
 </html>

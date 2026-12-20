@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from app.config import INDEX_CONSTITUENTS, INDEX_META, INDEX_ORDER, STOCK_CATALOG, resolve_index_name
+from app.config import FNO_SYMBOL_SET, INDEX_CONSTITUENTS, INDEX_META, INDEX_ORDER, STOCK_CATALOG, resolve_index_name
 from app.indicators import (
     TIMEFRAME_CONFIG,
     enrich_candles_with_indicators,
@@ -20,6 +20,7 @@ from app.indicators import (
     normalize_timeframe,
     round_to_strike,
 )
+from app.nifty_signals import evaluate_nifty_ema9_oi_signals
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -219,16 +220,27 @@ class MarketSimulator:
         tf = normalize_timeframe(tf)
         key = (symbol, kind, tf)
         if key not in self._candles_store:
-            st = self.stocks[symbol]
             bars = TIMEFRAME_CONFIG[tf].get("sim_bars", 600)
-            if kind == "spot":
-                c_list, _ = _generate_candles_for_tf(symbol, st["ltp"], st["pct"], tf, bars=bars, base_vol=42000)
-            elif kind == "CE":
-                opt_pct = ((st["ce_ltp"] - st["ce_prev_close"]) / max(st["ce_prev_close"], 0.01)) * 100.0
-                c_list, _ = _generate_candles_for_tf(f"{symbol}_CE", st["ce_ltp"], opt_pct, tf, bars=bars, base_vol=14000)
+            if kind == "index":
+                iq = self.indices_quote[symbol]
+                c_list, _ = _generate_candles_for_tf(f"IDX_{symbol}", iq["ltp"], iq["pct"], tf, bars=bars, base_vol=180000)
+            elif kind in ("NIFTY_CE", "NIFTY_PE"):
+                iq = self.indices_quote["NIFTY 50"]
+                atm = round_to_strike(iq["ltp"], 50.0)
+                opt_t = "CE" if kind == "NIFTY_CE" else "PE"
+                prem = self._option_price_for_strike(iq["ltp"], atm, opt_t, 140.0, 50.0)
+                opt_pct = iq["pct"] * (3.2 if opt_t == "CE" else -3.0)
+                c_list, _ = _generate_candles_for_tf(f"IDX_{kind}_{int(atm)}", prem, opt_pct, tf, bars=bars, base_vol=95000)
             else:
-                opt_pct = ((st["pe_ltp"] - st["pe_prev_close"]) / max(st["pe_prev_close"], 0.01)) * 100.0
-                c_list, _ = _generate_candles_for_tf(f"{symbol}_PE", st["pe_ltp"], opt_pct, tf, bars=bars, base_vol=12500)
+                st = self.stocks[symbol]
+                if kind == "spot":
+                    c_list, _ = _generate_candles_for_tf(symbol, st["ltp"], st["pct"], tf, bars=bars, base_vol=42000)
+                elif kind == "CE":
+                    opt_pct = ((st["ce_ltp"] - st["ce_prev_close"]) / max(st["ce_prev_close"], 0.01)) * 100.0
+                    c_list, _ = _generate_candles_for_tf(f"{symbol}_CE", st["ce_ltp"], opt_pct, tf, bars=bars, base_vol=14000)
+                else:
+                    opt_pct = ((st["pe_ltp"] - st["pe_prev_close"]) / max(st["pe_prev_close"], 0.01)) * 100.0
+                    c_list, _ = _generate_candles_for_tf(f"{symbol}_PE", st["pe_ltp"], opt_pct, tf, bars=bars, base_vol=12500)
             self._candles_store[key] = c_list
         return self._candles_store[key]
 
@@ -287,6 +299,19 @@ class MarketSimulator:
 
             # Update latest candle bar for any already-initialized (symbol, kind, tf) series
             for (sym, kind, _tf), c_list in list(self._candles_store.items()):
+                if kind == "index":
+                    iq = self.indices_quote.get(sym)
+                    if iq:
+                        self._update_latest_bar(c_list, iq["ltp"], self._rng.randint(1200, 6500))
+                    continue
+                if kind in ("NIFTY_CE", "NIFTY_PE"):
+                    iq = self.indices_quote.get("NIFTY 50")
+                    if iq:
+                        atm = round_to_strike(iq["ltp"], 50.0)
+                        opt_t = "CE" if kind == "NIFTY_CE" else "PE"
+                        prem = self._option_price_for_strike(iq["ltp"], atm, opt_t, 140.0, 50.0)
+                        self._update_latest_bar(c_list, prem, self._rng.randint(900, 4200))
+                    continue
                 st = self.stocks.get(sym)
                 if not st:
                     continue
@@ -352,6 +377,7 @@ class MarketSimulator:
             rows.append({"type": label, "kind": kind, "strike": strike, "ltp": row_ltp, "oi": int(row_oi)})
 
         return {
+            "has_data": True,
             "symbol": symbol,
             "expiry": expiry,
             "lot_size": lot_size,
@@ -365,7 +391,7 @@ class MarketSimulator:
 
     def get_snapshot(
         self,
-        index_name: str = "Nifty 50",
+        index_name: str = "NIFTY F&O",
         symbol: str = "RELIANCE",
         side: str = "gainer",
         spot_tf: str = "5m",
@@ -374,17 +400,173 @@ class MarketSimulator:
         opt_candle_type: str = "candles",
         spot_indicators: Optional[Iterable[str]] = None,
         opt_indicators: Optional[Iterable[str]] = None,
+        terminal: str = "all",
+        nifty_tf: str = "1m",
+        nifty_candle_type: str = "candles",
+        nifty_indicators: Optional[Iterable[str]] = None,
+        nifty_opt_tf: str = "1m",
+        nifty_opt_candle_type: str = "candles",
+        nifty_opt_indicators: Optional[Iterable[str]] = None,
+        nifty_view_dir: str = "auto",
+        nifty_view_target: float = 0.0,
     ) -> Dict:
         """Return a complete UI snapshot payload with custom timeframes, candle types, and indicators."""
         with self._lock:
+            term_norm = "1" if str(terminal) == "1" else ("2" if str(terminal) == "2" else "all")
+            need_t1 = term_norm in ("1", "all")
+            n_tf = normalize_timeframe(nifty_tf)
+            n_ct = normalize_candle_type(nifty_candle_type)
+            no_tf = normalize_timeframe(nifty_opt_tf)
+            no_ct = normalize_candle_type(nifty_opt_candle_type)
+            nv_dir = "up" if str(nifty_view_dir).lower() == "up" else ("down" if str(nifty_view_dir).lower() == "down" else "auto")
+            try:
+                nv_tgt = float(nifty_view_target or 0.0)
+            except (TypeError, ValueError):
+                nv_tgt = 0.0
+            if nv_tgt < 0:
+                nv_tgt = 0.0
             idx = resolve_index_name(index_name)
+            side_norm = "loser" if side == "loser" else "gainer"
+
+            idx_hdr = [
+                {k: v for k, v in self.indices_quote["NIFTY 50"].items() if k != "anchor"},
+                {k: v for k, v in self.indices_quote["BANK NIFTY"].items() if k != "anchor"},
+                {k: v for k, v in self.indices_quote["SENSEX"].items() if k != "anchor"},
+            ]
+
+            nifty_index_payload = None
+            nifty_oc = None
+            nifty_atm_option_payload = None
+            if need_t1:
+                nifty_q = self.indices_quote["NIFTY 50"]
+                nifty_raw = self._get_or_init_candles("NIFTY 50", "index", n_tf)
+                nifty_inds = list(nifty_indicators) if nifty_indicators is not None else ["ema9", "volume"]
+                nifty_enriched = enrich_candles_with_indicators(
+                    [dict(c) for c in nifty_raw],
+                    candle_type=n_ct,
+                    enabled_indicators=nifty_inds,
+                )
+                nifty_index_payload = {
+                    "symbol": "NIFTY 50",
+                    "ltp": nifty_q["ltp"],
+                    "change": nifty_q["change"],
+                    "pct": nifty_q["pct"],
+                    "timeframe": n_tf,
+                    "candle_type": n_ct,
+                    "chart": nifty_enriched,
+                }
+                nifty_ce_ois = {k: self.nifty_oi_offsets[(k * 50, "CE")] for k in (0, 1, 2, 3)}
+                nifty_pe_ois = {k: self.nifty_oi_offsets[(k * 50, "PE")] for k in (0, -1, -2, -3)}
+                nifty_oc = self._build_4col_oc(
+                    symbol="NIFTY",
+                    spot_ltp=nifty_q["ltp"],
+                    step=50.0,
+                    base_prem=140.0,
+                    ce_ois=nifty_ce_ois,
+                    pe_ois=nifty_pe_ois,
+                    atm_opt_type="CE",
+                    expiry="Sim",
+                    lot_size=65,
+                )
+                sim_oi_map = {}
+                sim_ce_base = float(nifty_oc["call_otm3_oi_sum"])
+                sim_pe_base = float(nifty_oc["put_otm3_oi_sum"])
+                for idx_c, c_bar in enumerate(nifty_raw):
+                    t_c = int(c_bar["time"])
+                    is_up_bar = float(c_bar["close"]) >= float(c_bar["open"])
+                    if idx_c == len(nifty_raw) - 1:
+                        sim_oi_map[t_c] = (sim_ce_base, sim_pe_base)
+                    elif is_up_bar:
+                        sim_oi_map[t_c] = (sim_ce_base * 0.85, sim_pe_base * 1.15)
+                    else:
+                        sim_oi_map[t_c] = (sim_ce_base * 1.15, sim_pe_base * 0.85)
+                nifty_sigs = evaluate_nifty_ema9_oi_signals(
+                    nifty_raw,
+                    sim_oi_map,
+                    timeframe=n_tf,
+                    is_market_open=True,
+                    oi_status={"loaded": len(nifty_raw), "total": len(nifty_raw), "ready": True, "expiry": "Sim"},
+                    view_dir=nv_dir,
+                    view_target=(nv_tgt if nv_tgt > 0 else None),
+                )
+                nifty_index_payload["signals"] = nifty_sigs
+
+                if nv_dir == "up":
+                    n_opt_side = "LONG"
+                    n_opt_source = "active" if nifty_sigs.get("active_trade") else ("forming" if nifty_sigs.get("forming_signal") else "view_up")
+                    n_opt_ref_spot = float(nifty_sigs["active_trade"]["entry"]) if nifty_sigs.get("active_trade") else float(nifty_q["ltp"])
+                elif nv_dir == "down":
+                    n_opt_side = "SHORT"
+                    n_opt_source = "active" if nifty_sigs.get("active_trade") else ("forming" if nifty_sigs.get("forming_signal") else "view_down")
+                    n_opt_ref_spot = float(nifty_sigs["active_trade"]["entry"]) if nifty_sigs.get("active_trade") else float(nifty_q["ltp"])
+                elif nifty_sigs.get("active_trade"):
+                    n_opt_side = nifty_sigs["active_trade"]["side"]
+                    n_opt_source = "active"
+                    n_opt_ref_spot = float(nifty_sigs["active_trade"]["entry"])
+                elif nifty_sigs.get("forming_signal"):
+                    n_opt_side = nifty_sigs["forming_signal"]["side"]
+                    n_opt_source = "forming"
+                    n_opt_ref_spot = float(nifty_q["ltp"])
+                elif nifty_sigs.get("latest_signal"):
+                    n_opt_side = nifty_sigs["latest_signal"]["side"]
+                    n_opt_source = "latest"
+                    n_opt_ref_spot = float(nifty_q["ltp"])
+                else:
+                    n_opt_side = "SHORT" if nifty_oc["call_otm3_oi_sum"] > nifty_oc["put_otm3_oi_sum"] else "LONG"
+                    n_opt_source = "oi_bias"
+                    n_opt_ref_spot = float(nifty_q["ltp"])
+
+                n_opt_type = "CE" if n_opt_side == "LONG" else "PE"
+                n_opt_atm = round_to_strike(n_opt_ref_spot, 50.0)
+                n_opt_kind = "NIFTY_CE" if n_opt_type == "CE" else "NIFTY_PE"
+                n_opt_raw = self._get_or_init_candles("NIFTY 50", n_opt_kind, no_tf)
+                no_inds = list(nifty_opt_indicators) if nifty_opt_indicators is not None else ["ema9", "volume"]
+                n_opt_enriched = enrich_candles_with_indicators(
+                    [dict(c) for c in n_opt_raw],
+                    candle_type=no_ct,
+                    enabled_indicators=no_inds,
+                )
+                n_opt_ltp = self._option_price_for_strike(nifty_q["ltp"], n_opt_atm, n_opt_type, 140.0, 50.0)
+                n_opt_pct = round(nifty_q["pct"] * (3.2 if n_opt_type == "CE" else -3.0), 2)
+                nifty_atm_option_payload = {
+                    "has_data": True,
+                    "symbol": "NIFTY",
+                    "contract_name": f"NIFTY {int(n_opt_atm):,} {n_opt_type}",
+                    "expiry": "Sim",
+                    "option_type": n_opt_type,
+                    "signal_side": n_opt_side,
+                    "signal_source": n_opt_source,
+                    "strike": n_opt_atm,
+                    "ltp": n_opt_ltp,
+                    "change": 0.0,
+                    "pct": n_opt_pct,
+                    "timeframe": no_tf,
+                    "candle_type": no_ct,
+                    "chart": n_opt_enriched,
+                }
+
+            if term_norm == "1":
+                return {
+                    "timestamp": int(time.time()),
+                    "mode": "simulation",
+                    "mode_label": "LIVE 1s SIMULATION",
+                    "terminal": "1",
+                    "indices_header": idx_hdr,
+                    "available_indices": INDEX_ORDER,
+                    "available_indices_meta": INDEX_META,
+                    "selected_index": idx,
+                    "selected_side": side_norm,
+                    "nifty_index": nifty_index_payload,
+                    "nifty_atm_option": nifty_atm_option_payload,
+                    "nifty_option_chain": nifty_oc,
+                }
+
             pool_syms = [s for s in INDEX_CONSTITUENTS[idx] if s in self.stocks]
             pool = [self.stocks[s] for s in pool_syms]
 
-            gainers = sorted(pool, key=lambda x: x["pct"], reverse=True)[:10]
-            losers = sorted(pool, key=lambda x: x["pct"])[:10]
+            gainers = sorted(pool, key=lambda x: x["pct"], reverse=True)
+            losers = sorted(pool, key=lambda x: x["pct"])
 
-            side_norm = "loser" if side == "loser" else "gainer"
             active_list = losers if side_norm == "loser" else gainers
 
             if symbol not in self.stocks:
@@ -407,74 +589,143 @@ class MarketSimulator:
             def _sim_rows(items: List[Dict], row_side: str) -> List[Dict]:
                 out = []
                 for idx_rank, x in enumerate(items, 1):
-                    c_list = self._get_or_init_candles(x["symbol"], "spot", s_tf)
-                    strat = evaluate_915_strategy(c_list, row_side)
+                    sym_i = x["symbol"]
+                    c_list = self._get_or_init_candles(sym_i, "spot", s_tf)
+                    strat = dict(evaluate_915_strategy(c_list, row_side))
+                    if strat.get("matched"):
+                        st_obj = self.stocks.get(sym_i)
+                        has_fno_i = sym_i in FNO_SYMBOL_SET and st_obj is not None
+                        if has_fno_i:
+                            ce_oi = int(sum(st_obj["ce_ois"].get(k, 0) for k in (1, 2, 3)))
+                            pe_oi = int(sum(st_obj["pe_ois"].get(k, 0) for k in (-1, -2, -3)))
+                            has_oi = (ce_oi > 0) or (pe_oi > 0)
+                            oi_ok = has_oi and ((ce_oi > pe_oi) if row_side == "loser" else (pe_oi > ce_oi))
+                        else:
+                            ce_oi = 0
+                            pe_oi = 0
+                            oi_ok = False
+                        stars = 2 if oi_ok else 1
+                        strat["stars"] = stars
+                        strat["double_star"] = (stars == 2)
+                        strat["oi_confirmed"] = oi_ok
+                        strat["has_fno"] = has_fno_i
+                        strat["call_otm3_oi_sum"] = ce_oi
+                        strat["put_otm3_oi_sum"] = pe_oi
+                    else:
+                        stars = 0
+                        strat["stars"] = 0
+                        strat["double_star"] = False
+                        strat["oi_confirmed"] = False
                     out.append({
                         "rank": idx_rank,
-                        "symbol": x["symbol"],
+                        "symbol": sym_i,
                         "ltp": x["ltp"],
                         "pct": x["pct"],
                         "change": x["change"],
-                        "star": bool(strat.get("matched")),
+                        "star": stars >= 1,
+                        "double_star": stars == 2,
+                        "stars": stars,
                         "strategy": strat,
                     })
+                out.sort(key=lambda r: -int(r.get("stars", 0)))
+                for rank_num, r in enumerate(out, 1):
+                    r["rank"] = rank_num
                 return out
 
             gainer_rows = _sim_rows(gainers, "gainer")
             loser_rows = _sim_rows(losers, "loser")
 
             opt_type = "PE" if side_norm == "loser" else "CE"
-            opt_raw = self._get_or_init_candles(symbol, opt_type, o_tf)
-            opt_prev = st["pe_prev_close"] if opt_type == "PE" else st["ce_prev_close"]
-            opt_ltp = st["pe_ltp"] if opt_type == "PE" else st["ce_ltp"]
-            opt_pct = round(((opt_ltp - opt_prev) / max(opt_prev, 0.01)) * 100.0, 2)
-            opt_enriched = enrich_candles_with_indicators(
-                [dict(c) for c in opt_raw],
-                candle_type=o_ct,
-                enabled_indicators=opt_indicators if opt_indicators is not None else ["volume"],
-            )
-
-            # Both Option Chains in identical 4-col format (Type, Strike, LTP, OI + 3-OTM Sums)
+            has_fno = symbol in FNO_SYMBOL_SET
             step = st["step"]
             atm = round_to_strike(st["ltp"], step)
-            base_prem = max(12.0, st["ltp"] * 0.016)
-            stock_oc = self._build_4col_oc(
-                symbol=st["symbol"],
-                spot_ltp=st["ltp"],
-                step=step,
-                base_prem=base_prem,
-                ce_ois=st["ce_ois"],
-                pe_ois=st["pe_ois"],
-                atm_opt_type=opt_type,
-                atm_ltp_override=opt_ltp,
-                expiry="Sim",
-                lot_size=1,
-            )
 
-            nifty_ltp = self.indices_quote["NIFTY 50"]["ltp"]
-            nifty_ce_ois = {k: self.nifty_oi_offsets[(k * 50, "CE")] for k in (0, 1, 2, 3)}
-            nifty_pe_ois = {k: self.nifty_oi_offsets[(k * 50, "PE")] for k in (0, -1, -2, -3)}
-            nifty_oc = self._build_4col_oc(
-                symbol="NIFTY",
-                spot_ltp=nifty_ltp,
-                step=50.0,
-                base_prem=140.0,
-                ce_ois=nifty_ce_ois,
-                pe_ois=nifty_pe_ois,
-                atm_opt_type="CE",
-                expiry="Sim",
-                lot_size=65,
-            )
+            if has_fno:
+                opt_raw = self._get_or_init_candles(symbol, opt_type, o_tf)
+                opt_prev = st["pe_prev_close"] if opt_type == "PE" else st["ce_prev_close"]
+                opt_ltp = st["pe_ltp"] if opt_type == "PE" else st["ce_ltp"]
+                opt_pct = round(((opt_ltp - opt_prev) / max(opt_prev, 0.01)) * 100.0, 2)
+                opt_enriched = enrich_candles_with_indicators(
+                    [dict(c) for c in opt_raw],
+                    candle_type=o_ct,
+                    enabled_indicators=opt_indicators if opt_indicators is not None else ["volume"],
+                )
+                base_prem = max(12.0, st["ltp"] * 0.016)
+                stock_oc = self._build_4col_oc(
+                    symbol=st["symbol"],
+                    spot_ltp=st["ltp"],
+                    step=step,
+                    base_prem=base_prem,
+                    ce_ois=st["ce_ois"],
+                    pe_ois=st["pe_ois"],
+                    atm_opt_type=opt_type,
+                    atm_ltp_override=opt_ltp,
+                    expiry="Sim",
+                    lot_size=1,
+                )
+                stock_opt_payload = {
+                    "has_data": True,
+                    "symbol": st["symbol"],
+                    "contract_name": f"{st['symbol']} {int(atm) if atm == int(atm) else atm:,} {opt_type}",
+                    "option_type": opt_type,
+                    "rule_side": side_norm,
+                    "strike": atm,
+                    "ltp": opt_ltp,
+                    "pct": opt_pct,
+                    "timeframe": o_tf,
+                    "candle_type": o_ct,
+                    "chart": opt_enriched,
+                }
+            else:
+                stock_oc = {
+                    "has_data": False,
+                    "symbol": st["symbol"],
+                    "expiry": "--",
+                    "lot_size": 1,
+                    "atm_strike": 0,
+                    "rows": [],
+                    "call_otm3_oi_sum": 0,
+                    "put_otm3_oi_sum": 0,
+                    "call_otm3_price_sum": 0.0,
+                    "put_otm3_price_sum": 0.0,
+                }
+                stock_opt_payload = {
+                    "has_data": False,
+                    "symbol": st["symbol"],
+                    "contract_name": "No Data",
+                    "option_type": opt_type,
+                    "rule_side": side_norm,
+                    "strike": 0,
+                    "ltp": 0.0,
+                    "pct": 0.0,
+                    "timeframe": o_tf,
+                    "candle_type": o_ct,
+                    "chart": {"candles": [], "volume": [], "latest": {}},
+                }
 
-            return {
+            active_strategy = dict(active_strategy)
+            if active_strategy.get("matched"):
+                ce_oi = int(stock_oc.get("call_otm3_oi_sum", 0) or 0)
+                pe_oi = int(stock_oc.get("put_otm3_oi_sum", 0) or 0)
+                has_oc_oi = bool(stock_oc.get("has_data")) and ((ce_oi > 0) or (pe_oi > 0))
+                oi_ok = has_oc_oi and ((ce_oi > pe_oi) if side_norm == "loser" else (pe_oi > ce_oi))
+                active_strategy["stars"] = 2 if oi_ok else 1
+                active_strategy["double_star"] = oi_ok
+                active_strategy["oi_confirmed"] = oi_ok
+                active_strategy["has_fno"] = bool(stock_oc.get("has_data"))
+                active_strategy["call_otm3_oi_sum"] = ce_oi
+                active_strategy["put_otm3_oi_sum"] = pe_oi
+            else:
+                active_strategy["stars"] = 0
+                active_strategy["double_star"] = False
+                active_strategy["oi_confirmed"] = False
+
+            payload = {
                 "timestamp": int(time.time()),
                 "mode": "simulation",
                 "mode_label": "LIVE 1s SIMULATION",
-                "indices_header": [
-                    {k: v for k, v in self.indices_quote["NIFTY 50"].items() if k != "anchor"},
-                    {k: v for k, v in self.indices_quote["BANK NIFTY"].items() if k != "anchor"},
-                    {k: v for k, v in self.indices_quote["SENSEX"].items() if k != "anchor"},
-                ],
+                "terminal": term_norm,
+                "indices_header": idx_hdr,
                 "available_indices": INDEX_ORDER,
                 "available_indices_meta": INDEX_META,
                 "selected_index": idx,
@@ -492,18 +743,11 @@ class MarketSimulator:
                     "chart": spot_enriched,
                     "strategy": active_strategy,
                 },
-                "stock_atm_option": {
-                    "symbol": st["symbol"],
-                    "contract_name": f"{st['symbol']} {int(atm) if atm == int(atm) else atm:,} {opt_type}",
-                    "option_type": opt_type,
-                    "rule_side": side_norm,
-                    "strike": atm,
-                    "ltp": opt_ltp,
-                    "pct": opt_pct,
-                    "timeframe": o_tf,
-                    "candle_type": o_ct,
-                    "chart": opt_enriched,
-                },
+                "stock_atm_option": stock_opt_payload,
                 "stock_option_chain": stock_oc,
-                "nifty_option_chain": nifty_oc,
             }
+            if need_t1:
+                payload["nifty_index"] = nifty_index_payload
+                payload["nifty_atm_option"] = nifty_atm_option_payload
+                payload["nifty_option_chain"] = nifty_oc
+            return payload

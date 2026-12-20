@@ -262,11 +262,13 @@ def _to_line_points(candles: List[Dict], values: List[Optional[float]]) -> List[
 
 def evaluate_915_strategy(candles: List[Dict], side: str = "gainer") -> Dict:
     """
-    Evaluate 09:15 IST first-candle 9 EMA + Previous-Day-High Volume breakout strategy.
+    Evaluate 09:15 IST first-candle 9 EMA + Previous-Day-High Volume + Candle Color strategy.
 
-    - Gainer (bullish): Today's 09:15 candle Low touches 9 EMA or crosses above 9 EMA from below,
+    - Gainer / Buy (bullish): Today's 09:15 candle is Green (close > open),
+      Low touches 9 EMA or crosses above 9 EMA from below,
       AND 09:15 candle volume > previous trading day's highest single-candle volume.
-    - Loser (bearish mirror): Today's 09:15 candle High touches 9 EMA or crosses below 9 EMA from above,
+    - Loser / Sell (bearish mirror): Today's 09:15 candle is Red (close < open),
+      High touches 9 EMA or crosses below 9 EMA from above,
       AND 09:15 candle volume > previous trading day's highest single-candle volume.
     """
     empty_res = {
@@ -274,6 +276,8 @@ def evaluate_915_strategy(candles: List[Dict], side: str = "gainer") -> Dict:
         "side": side,
         "ema_ok": False,
         "vol_ok": False,
+        "color_ok": False,
+        "candle_color": "",
         "reason": "Insufficient data",
     }
     if not candles or len(candles) < 12:
@@ -332,7 +336,9 @@ def evaluate_915_strategy(candles: List[Dict], side: str = "gainer") -> Dict:
 
     ema_ok = bool(touched or crossed)
     vol_ok = prev_max_vol > 0 and first_vol > prev_max_vol
-    matched = bool(ema_ok and vol_ok)
+    candle_color = "green" if cl > o else ("red" if cl < o else "doji")
+    color_ok = (cl < o) if side == "loser" else (cl > o)
+    matched = bool(ema_ok and vol_ok and color_ok)
     vol_ratio = round(first_vol / prev_max_vol, 2) if prev_max_vol > 0 else 0.0
 
     return {
@@ -340,6 +346,8 @@ def evaluate_915_strategy(candles: List[Dict], side: str = "gainer") -> Dict:
         "side": side,
         "ema_ok": ema_ok,
         "vol_ok": vol_ok,
+        "color_ok": color_ok,
+        "candle_color": candle_color,
         "first_time": int(first_bar["time"]),
         "first_date": first_dt.strftime("%d %b %H:%M"),
         "first_open": round(o, 2),
@@ -351,6 +359,93 @@ def evaluate_915_strategy(candles: List[Dict], side: str = "gainer") -> Dict:
         "prev_day_date": prev_date.strftime("%d %b"),
         "prev_day_max_volume": prev_max_vol,
         "vol_ratio": vol_ratio,
+    }
+
+
+def extract_prev_day_baseline(candles: List[Dict], target_date=None) -> Optional[Dict]:
+    """Extract previous trading day's closing EMA(9), close, and single-candle Max Volume."""
+    if not candles:
+        return None
+    if target_date is None:
+        target_date = datetime.now(IST).date()
+    prev_bars = [c for c in candles if datetime.fromtimestamp(int(c["time"]), tz=IST).date() < target_date]
+    if len(prev_bars) < 9:
+        return None
+    prev_date = datetime.fromtimestamp(int(prev_bars[-1]["time"]), tz=IST).date()
+    prev_vols = [
+        int(c.get("volume", 0))
+        for c in prev_bars
+        if datetime.fromtimestamp(int(c["time"]), tz=IST).date() == prev_date
+    ]
+    if not prev_vols:
+        return None
+    emas = compute_ema([float(c["close"]) for c in prev_bars], 9)
+    prev_ema = emas[-1]
+    if prev_ema is None:
+        return None
+    return {
+        "prev_day_date": prev_date.strftime("%d %b"),
+        "prev_date_iso": prev_date.isoformat(),
+        "prev_day_max_volume": int(max(prev_vols)),
+        "prev_ema9": float(prev_ema),
+        "prev_close": float(prev_bars[-1]["close"]),
+    }
+
+
+def evaluate_915_from_live_bar(baseline: Dict, first_bar: Dict, side: str = "gainer") -> Dict:
+    """Evaluate 09:15 strategy at 09:19 IST using pre-warmed baseline + live 09:15 bar OHLCV."""
+    prev_ema = float(baseline["prev_ema9"])
+    prev_close = float(baseline["prev_close"])
+    prev_max_vol = int(baseline["prev_day_max_volume"])
+
+    o = float(first_bar["open"])
+    h = float(first_bar["high"])
+    l = float(first_bar["low"])
+    cl = float(first_bar["close"])
+    first_vol = int(first_bar.get("volume", 0))
+    first_dt = datetime.fromtimestamp(int(first_bar["time"]), tz=IST)
+
+    # Exact EMA(9) recurrence matching compute_ema(..., 9) when len(prev_bars) >= 9
+    ema = round(cl * 0.2 + prev_ema * 0.8, 2)
+    tol = max(0.05, float(ema) * 0.0005)
+
+    if side == "loser":
+        touched = abs(h - ema) <= tol or (l <= ema <= h and cl <= ema + tol)
+        crossed = (o >= ema - tol and cl < ema) or (
+            prev_close > prev_ema and h >= ema - tol and cl < ema
+        )
+    else:
+        touched = abs(l - ema) <= tol or (l <= ema <= h and cl >= ema - tol)
+        crossed = (o <= ema + tol and cl > ema) or (
+            prev_close < prev_ema and l <= ema + tol and cl > ema
+        )
+
+    ema_ok = bool(touched or crossed)
+    vol_ok = prev_max_vol > 0 and first_vol > prev_max_vol
+    candle_color = "green" if cl > o else ("red" if cl < o else "doji")
+    color_ok = (cl < o) if side == "loser" else (cl > o)
+    matched = bool(ema_ok and vol_ok and color_ok)
+    vol_ratio = round(first_vol / prev_max_vol, 2) if prev_max_vol > 0 else 0.0
+
+    return {
+        "matched": matched,
+        "side": side,
+        "ema_ok": ema_ok,
+        "vol_ok": vol_ok,
+        "color_ok": color_ok,
+        "candle_color": candle_color,
+        "first_time": int(first_bar["time"]),
+        "first_date": first_dt.strftime("%d %b %H:%M"),
+        "first_open": round(o, 2),
+        "first_high": round(h, 2),
+        "first_low": round(l, 2),
+        "first_close": round(cl, 2),
+        "first_ema9": round(float(ema), 2),
+        "first_volume": first_vol,
+        "prev_day_date": baseline["prev_day_date"],
+        "prev_day_max_volume": prev_max_vol,
+        "vol_ratio": vol_ratio,
+        "source": "live_919",
     }
 
 

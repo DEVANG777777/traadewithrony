@@ -224,9 +224,23 @@ html, body {
   background: #1d6ce0;
 }
 
+.scan-progress-pill {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 700;
+  color: #1e40af;
+  background: #dbeafe;
+  border: 1px solid #93c5fd;
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 1.5;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .stock-table-head {
   display: grid;
-  grid-template-columns: 18px minmax(56px, 1fr) 56px 64px 50px;
+  grid-template-columns: 26px minmax(56px, 1fr) 56px 64px 50px;
   gap: 3px;
   padding: 5px 6px;
   font-size: 11px;
@@ -246,9 +260,9 @@ html, body {
 }
 
 .stock-row {
-  flex: 1;
+  flex: 0 0 auto;
   display: grid;
-  grid-template-columns: 18px minmax(56px, 1fr) 56px 64px 50px;
+  grid-template-columns: 26px minmax(56px, 1fr) 56px 64px 50px;
   gap: 3px;
   align-items: center;
   padding: 5px 6px;
@@ -257,12 +271,30 @@ html, body {
   border-left: 3px solid transparent;
   cursor: pointer;
   transition: background 0.10s ease;
-  min-height: 36px;
+  min-height: 32px;
   max-height: 56px;
 }
 
 .stock-row:hover {
   background: #f1f5f9;
+}
+
+.stock-row.star-matched {
+  background: #fffbeb;
+  border-left-color: #f59e0b;
+}
+
+.stock-row.star-matched:hover {
+  background: #fef3c7;
+}
+
+.stock-row.double-star-matched {
+  background: #fef3c7;
+  border-left-color: #ea580c;
+}
+
+.stock-row.double-star-matched:hover {
+  background: #fde68a;
 }
 
 .stock-row.selected-gainer {
@@ -311,9 +343,24 @@ html, body {
   flex-shrink: 0;
 }
 
+.stock-star.stock-star-double {
+  color: #ffffff;
+  background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+  border-color: #c2410c;
+  box-shadow: 0 1px 3px rgba(234, 88, 12, 0.35);
+  letter-spacing: -0.04em;
+  padding: 1px 4px;
+}
+
 .hint-star {
   color: #d97706;
   font-weight: 800;
+}
+
+.hint-star-double {
+  color: #ea580c;
+  font-weight: 900;
+  letter-spacing: -0.04em;
 }
 
 .stock-ltp {
@@ -797,6 +844,17 @@ html, body {
   background: #fde68a;
 }
 
+.strategy-pill.double-matched {
+  background: linear-gradient(135deg, #fef3c7 0%, #fed7aa 100%);
+  color: #9a3412;
+  border-color: #ea580c;
+  font-weight: 800;
+}
+
+.strategy-pill.double-matched:hover {
+  background: #fde68a;
+}
+
 .indicator-legend {
   display: flex;
   align-items: center;
@@ -856,7 +914,7 @@ html, body {
 .chart-latest-btn {
   position: absolute;
   right: 74px;
-  bottom: 8px;
+  bottom: 34px;
   z-index: 10;
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.94);
@@ -896,26 +954,30 @@ html, body {
 .chart-stack-wrap {
   display: flex;
   flex-direction: column;
-  height: clamp(275px, 35.5vh, 445px);
-  min-height: 275px;
+  height: clamp(285px, 37vh, 445px);
+  min-height: 285px;
+  overflow: hidden;
 }
 
 .chart-box {
   width: 100%;
   position: relative;
+  cursor: crosshair;
 }
 
 .price-box {
-  flex: 1;
-  min-height: 185px;
+  flex: 1 1 0;
+  min-height: 110px;
+  overflow: hidden;
 }
 
 .rsi-pane-wrap {
-  flex: 0 0 68px;
-  height: 68px;
+  flex: 0 0 78px;
+  height: 78px;
   border-top: 1px solid #e2e8f0;
   position: relative;
   padding-top: 2px;
+  overflow: hidden;
 }
 
 .rsi-box {
@@ -1293,8 +1355,8 @@ body.charts-only-mode .chart-panel-card .tv-chk-pill {
 }
 
 body.charts-only-mode .chart-panel-card .rsi-pane-wrap {
-  flex: 0 0 92px;
-  height: 92px;
+  flex: 0 0 96px;
+  height: 96px;
 }
 
 body.charts-only-mode .chart-panel-card .rsi-badge {
@@ -1362,8 +1424,8 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 }
 
 .panel-card.hd-expanded .rsi-pane-wrap {
-  flex: 0 0 110px;
-  height: 110px;
+  flex: 0 0 112px;
+  height: 112px;
 }
 
 .panel-card.hd-expanded .rsi-badge {
@@ -1513,4 +1575,458 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
   height: 30px;
   font-size: 13px;
   padding: 0 11px;
+}
+
+/* NON-F&O NO DATA OVERLAYS */
+.chart-no-data {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.96);
+  text-align: center;
+  gap: 4px;
+  user-select: none;
+}
+
+.chart-no-data.hidden {
+  display: none;
+}
+
+.chart-no-data-title {
+  font-size: 20px;
+  font-weight: 800;
+  color: #64748b;
+  letter-spacing: 0.02em;
+}
+
+.chart-no-data-sub {
+  font-size: 12px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.stock-simple-oc tr.row-no-data > td.oc-no-data {
+  text-align: center;
+  padding: 28px 10px;
+  font-size: 16px;
+  font-weight: 800;
+  color: #64748b;
+  background: #f8fafc !important;
+  border-bottom: none;
+}
+
+/* ============================================================================
+   TERMINAL 1 / TERMINAL 2 SWITCHER & TERMINAL 1 LAYOUT
+   ============================================================================ */
+.terminal-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: #f1f5f9;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.term-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #475569;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+  cursor: pointer;
+}
+
+.term-tab:hover {
+  color: var(--blue);
+  background: #eff6ff;
+}
+
+.term-tab.active {
+  background: var(--blue);
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(29, 108, 224, 0.28);
+}
+
+.term-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #1e293b;
+  letter-spacing: 0.03em;
+}
+
+.term-tab.active .term-badge {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.t1-chart-stack {
+  flex: 1 1 0;
+  height: clamp(340px, calc(100vh - 255px), 640px);
+  min-height: 300px;
+  overflow: hidden;
+}
+
+.t1-oc-card {
+  flex: 0 0 auto;
+  justify-content: flex-start;
+  gap: 4px;
+}
+
+.t1-oc-card .oc-table-wrap {
+  flex: 0 0 auto;
+}
+
+.t1-oc-card .stock-simple-oc th {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.t1-oc-card .stock-simple-oc td {
+  padding: 3.5px 8px;
+  font-size: 13px;
+}
+
+.t1-oc-card .stock-oc-sum {
+  margin-top: 2px;
+  padding: 4.5px 8px;
+  font-size: 11.5px;
+  white-space: normal;
+  line-height: 1.3;
+}
+
+.t1-opt-card {
+  flex: 1 1 0;
+  min-height: 230px;
+}
+
+.t1-opt-chart-stack {
+  flex: 1 1 0;
+  height: clamp(200px, calc(100vh - 495px), 440px);
+  min-height: 165px;
+  overflow: hidden;
+}
+
+@media (min-width: 1200px) {
+  .t1-chart-card {
+    height: calc(100vh - 76px);
+    min-height: 500px;
+    max-height: 960px;
+  }
+  .t1-chart-card .t1-chart-stack {
+    flex: 1 1 0;
+    height: auto;
+    min-height: 240px;
+  }
+  .t1-right-col {
+    height: calc(100vh - 76px);
+    min-height: 500px;
+    max-height: 960px;
+  }
+  .t1-opt-card {
+    flex: 1 1 0;
+    min-height: 210px;
+  }
+  .t1-opt-card .t1-opt-chart-stack {
+    flex: 1 1 0;
+    height: auto;
+    min-height: 140px;
+  }
+}
+
+.panel-card.hd-expanded.t1-chart-card,
+.panel-card.hd-expanded.t1-opt-card {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 0 !important;
+}
+
+.panel-card.hd-expanded .t1-chart-stack,
+.panel-card.hd-expanded .t1-opt-chart-stack {
+  height: auto;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+/* ============================================================================
+   NIFTY 9 EMA + VOL + 3-OTM OI SIGNAL OVERLAY, PILL & MENU
+   ============================================================================ */
+.nifty-sig-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 5;
+  display: block;
+}
+
+.strategy-pill.sig-badge-short {
+  background: #fee2e2;
+  color: #b91c1c;
+  border-color: #fca5a5;
+}
+
+.strategy-pill.sig-badge-forming {
+  background: #fef3c7;
+  color: #b45309;
+  border-color: #fcd34d;
+}
+
+.sig-menu {
+  width: 316px;
+  max-height: 440px;
+  overflow-y: auto;
+}
+
+.sig-oi-status {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0369a1;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  border-radius: 5px;
+  padding: 4px 7px;
+  margin: 4px 0 6px;
+  text-align: center;
+}
+
+.sig-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.sig-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 5px;
+  padding: 4px 3px;
+}
+
+.sig-stat span {
+  font-size: 9.5px;
+  color: #64748b;
+  font-weight: 600;
+}
+
+.sig-stat strong {
+  font-size: 11px;
+  color: #0f172a;
+  font-weight: 800;
+}
+
+.sig-list-head {
+  font-size: 10px;
+  font-weight: 700;
+  color: #64748b;
+  padding: 3px 2px;
+  border-top: 1px solid #e2e8f0;
+  margin-top: 2px;
+}
+
+.sig-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.sig-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #ffffff;
+  padding: 5px 7px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.1s ease, border-color 0.1s ease;
+}
+
+.sig-row:hover {
+  background: #f8fafc;
+  border-color: #93c5fd;
+}
+
+.sig-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.sig-side.sig-long { color: #047857; }
+.sig-side.sig-short { color: #be123c; }
+.sig-time { color: #475569; font-weight: 600; font-size: 10.5px; }
+.sig-out.sig-win { color: #047857; }
+.sig-out.sig-loss { color: #be123c; }
+.sig-out.sig-active { color: #1d4ed8; }
+
+.sig-row-sub {
+  font-size: 10px;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.sig-row-oi {
+  font-size: 9.5px;
+  color: #64748b;
+  font-weight: 600;
+}
+
+.sig-empty {
+  font-size: 11px;
+  color: #64748b;
+  text-align: center;
+  padding: 12px 6px;
+}
+
+/* ============================================================================
+   MY NIFTY PRICE VIEW BAR (TERMINAL 1)
+   ============================================================================ */
+.nifty-view-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-bottom: 4px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  flex-shrink: 0;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.nifty-view-bar.view-up {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+
+.nifty-view-bar.view-down {
+  background: #fef2f2;
+  border-color: #fca5a5;
+}
+
+.nifty-view-lbl {
+  font-size: 11px;
+  font-weight: 800;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.nifty-view-select {
+  height: 24px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.nifty-view-input {
+  width: 158px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 11.5px;
+  font-weight: 700;
+  outline: none;
+}
+
+.nifty-view-input:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 2px rgba(29, 108, 224, 0.14);
+}
+
+.nifty-view-apply {
+  height: 24px;
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.nifty-view-apply:hover {
+  background: #1558c0;
+  border-color: #1558c0;
+  color: #ffffff;
+}
+
+.nifty-view-status {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 700;
+  color: #475569;
+  white-space: nowrap;
+}
+
+.nifty-view-bar.view-up .nifty-view-status {
+  color: #047857;
+}
+
+.nifty-view-bar.view-down .nifty-view-status {
+  color: #b91c1c;
+}
+
+.panel-card.hd-expanded .nifty-view-lbl,
+.panel-card.hd-expanded .nifty-view-status {
+  font-size: 12.5px;
+}
+
+.panel-card.hd-expanded .nifty-view-input,
+.panel-card.hd-expanded .nifty-view-select,
+.panel-card.hd-expanded .nifty-view-apply {
+  height: 29px;
+  font-size: 12.5px;
+}
+
+@media (max-width: 767.98px) {
+  .nifty-view-status {
+    margin-left: 0;
+    width: 100%;
+  }
+  .t1-chart-stack {
+    height: clamp(320px, 52vh, 480px);
+    min-height: 300px;
+  }
+  .t1-opt-chart-stack {
+    height: 300px;
+    min-height: 260px;
+  }
+  .terminal-switcher {
+    width: 100%;
+    justify-content: center;
+  }
+  .term-tab {
+    flex: 1;
+    justify-content: center;
+  }
 }
