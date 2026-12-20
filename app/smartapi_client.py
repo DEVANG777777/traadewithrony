@@ -41,6 +41,7 @@ logger = logging.getLogger("smartapi_live")
 IST = timezone(timedelta(hours=5, minutes=30))
 SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 SCRIP_MASTER_PATH = DATA_DIR / "OpenAPIScripMaster.json"
+SCRIP_FILTERED_PATH = DATA_DIR / "scrip_filtered.json"
 BASELINE_CACHE_PATH = DATA_DIR / "prev_day_baseline.json"
 STRATEGY_CACHE_PATH = DATA_DIR / "strategy_915_cache.json"
 NIFTY_OI_CACHE_PATH = DATA_DIR / "nifty_oi_cache.json"
@@ -122,6 +123,11 @@ class SmartAPILiveClient:
         self._enriched_cache: Dict[Tuple, Dict] = {}
         self._strategy_cache: Dict[Tuple[str, str, str], Tuple[float, Dict]] = {}
         self._strategy_targets: List[Tuple[str, str, str, str]] = []
+        self._option_prefetch_targets: List[Tuple[str, str, str]] = []
+        self._priority_candle_queue: Deque[Tuple[str, str, str]] = deque(maxlen=10)
+        self._priority_candle_inflight: set[str] = set()
+        self._priority_candle_event = threading.Event()
+        self._priority_candle_thread: Optional[threading.Thread] = None
         self._scanner_thread: Optional[threading.Thread] = None
         self._subscribed_tokens: set[str] = set()
         self._seeded_nfo_tokens: set[str] = set()
@@ -205,6 +211,13 @@ class SmartAPILiveClient:
             )
             self._nifty_oi_thread.start()
 
+            self._priority_candle_thread = threading.Thread(
+                target=self._priority_candle_worker,
+                daemon=True,
+                name="Priority-Candle-Fetch",
+            )
+            self._priority_candle_thread.start()
+
             self.connected = True
             self.status_message = "Connected to Angel One SmartAPI"
             return True, self.status_message
@@ -216,6 +229,7 @@ class SmartAPILiveClient:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._priority_candle_event.set()
         self._ws_open = False
         if self.sws:
             try:
@@ -230,27 +244,98 @@ class SmartAPILiveClient:
         self._seeding_in_flight.clear()
         self._ws_1m_bars.clear()
 
-    def _load_scrip_master(self) -> None:
-        """Download and index NSE EQ and nearest-expiry NFO option contracts + strike ladders."""
-        refresh = True
-        if SCRIP_MASTER_PATH.exists():
-            age = time.time() - SCRIP_MASTER_PATH.stat().st_mtime
-            if age < 12 * 3600:
-                refresh = False
+    def _apply_scrip_indexes(
+        self,
+        eq_tokens: Dict[str, str],
+        nfo_options: Dict[Tuple[str, float, str], Dict],
+        strikes_by_name: Dict[str, List[float]],
+        expiry_by_name: Dict[str, str],
+        lotsize_by_name: Dict[str, int],
+        nifty_fut: Dict,
+    ) -> None:
+        with self._lock:
+            self.eq_tokens = eq_tokens
+            self.token_to_eq = {tok: sym for sym, tok in eq_tokens.items()}
+            self.nfo_options = nfo_options
+            self.strikes_by_name = strikes_by_name
+            self.expiry_by_name = expiry_by_name
+            self.lotsize_by_name = lotsize_by_name
+            self.token_to_opt = {
+                str(row.get("token", "")): key
+                for key, row in nfo_options.items()
+                if row.get("token")
+            }
+            self.nifty_fut_token = str(nifty_fut.get("token", "") or "")
+            self.nifty_fut_symbol = str(nifty_fut.get("symbol", "") or "")
+            self.nifty_fut_lotsize = max(1, int(nifty_fut.get("lotsize", 65) or 65))
 
-        if refresh:
-            resp = requests.get(SCRIP_MASTER_URL, timeout=30)
-            resp.raise_for_status()
-            SCRIP_MASTER_PATH.write_bytes(resp.content)
+    def _save_filtered_scrip_cache(
+        self,
+        date_iso: str,
+        eq_tokens: Dict[str, str],
+        nfo_options: Dict[Tuple[str, float, str], Dict],
+        strikes_by_name: Dict[str, List[float]],
+        expiry_by_name: Dict[str, str],
+        lotsize_by_name: Dict[str, int],
+        nifty_fut: Dict,
+    ) -> None:
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            compact_opts = [
+                [name, strike, opt_type, {"token": str(row.get("token", "")), "symbol": row.get("symbol", ""), "lotsize": row.get("lotsize", 1)}]
+                for (name, strike, opt_type), row in nfo_options.items()
+            ]
+            payload = {
+                "date": date_iso,
+                "eq_tokens": eq_tokens,
+                "strikes_by_name": strikes_by_name,
+                "expiry_by_name": expiry_by_name,
+                "lotsize_by_name": lotsize_by_name,
+                "nifty_fut": nifty_fut,
+                "nfo_options": compact_opts,
+            }
+            tmp_path = SCRIP_FILTERED_PATH.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+            tmp_path.replace(SCRIP_FILTERED_PATH)
+        except Exception as exc:
+            logger.warning("Failed saving compact scrip cache: %s", exc)
 
+    def _load_filtered_scrip_cache(self, today_iso: str) -> bool:
+        if not SCRIP_FILTERED_PATH.exists():
+            return False
+        try:
+            payload = json.loads(SCRIP_FILTERED_PATH.read_text(encoding="utf-8"))
+            if payload.get("date") != today_iso:
+                return False
+            eq_tokens = {str(k): str(v) for k, v in (payload.get("eq_tokens") or {}).items()}
+            if not eq_tokens:
+                return False
+            nfo_options = {
+                (str(item[0]), float(item[1]), str(item[2])): item[3]
+                for item in (payload.get("nfo_options") or [])
+            }
+            strikes_by_name = {
+                str(k): [float(x) for x in v]
+                for k, v in (payload.get("strikes_by_name") or {}).items()
+            }
+            expiry_by_name = {str(k): str(v) for k, v in (payload.get("expiry_by_name") or {}).items()}
+            lotsize_by_name = {str(k): int(v) for k, v in (payload.get("lotsize_by_name") or {}).items()}
+            nifty_fut = payload.get("nifty_fut") or {}
+            self._apply_scrip_indexes(eq_tokens, nfo_options, strikes_by_name, expiry_by_name, lotsize_by_name, nifty_fut)
+            logger.info("Loaded compact scrip cache (%d EQ, %d NFO opts)", len(eq_tokens), len(nfo_options))
+            return True
+        except Exception as exc:
+            logger.warning("Compact scrip cache load failed: %s", exc)
+            return False
+
+    def _parse_raw_scrip_master(self) -> None:
         raw = json.loads(SCRIP_MASTER_PATH.read_text(encoding="utf-8"))
         wanted = set(STOCK_CATALOG.keys())
         now_dt = datetime.now(IST).date()
 
         nfo_candidates: Dict[str, List[Tuple[datetime.date, Dict]]] = {}
         nifty_fut_candidates: List[Tuple[datetime.date, Dict]] = []
-        self.eq_tokens.clear()
-        self.token_to_eq.clear()
+        eq_tokens: Dict[str, str] = {}
 
         for row in raw:
             exch = row.get("exch_seg")
@@ -260,13 +345,11 @@ class SmartAPILiveClient:
             if exch == "NSE" and sym.endswith("-EQ"):
                 base = sym[:-3]
                 if base in wanted:
-                    self.eq_tokens[base] = tok
-                    self.token_to_eq[tok] = base
+                    eq_tokens[base] = tok
             elif exch == "NSE" and sym.endswith(("-BE", "-RR")):
                 base = sym.rsplit("-", 1)[0]
-                if base in wanted and base not in self.eq_tokens:
-                    self.eq_tokens[base] = tok
-                    self.token_to_eq[tok] = base
+                if base in wanted and base not in eq_tokens:
+                    eq_tokens[base] = tok
             elif exch == "NFO" and row.get("instrumenttype") in ("OPTIDX", "OPTSTK"):
                 if name == "NIFTY" or name in FNO_SYMBOL_SET:
                     exp_str = row.get("expiry", "")
@@ -285,30 +368,30 @@ class SmartAPILiveClient:
                 if exp_dt >= now_dt:
                     nifty_fut_candidates.append((exp_dt, row))
 
-        self.nifty_fut_token = ""
-        self.nifty_fut_symbol = ""
-        self.nifty_fut_lotsize = 65
+        nifty_fut = {"token": "", "symbol": "", "lotsize": 65}
         if nifty_fut_candidates:
             nearest_fut_dt, nearest_fut_row = min(nifty_fut_candidates, key=lambda x: x[0])
-            self.nifty_fut_token = str(nearest_fut_row.get("token", ""))
-            self.nifty_fut_symbol = str(nearest_fut_row.get("symbol", ""))
             try:
-                self.nifty_fut_lotsize = max(1, int(nearest_fut_row.get("lotsize", 65) or 65))
+                fut_lot = max(1, int(nearest_fut_row.get("lotsize", 65) or 65))
             except (TypeError, ValueError):
-                self.nifty_fut_lotsize = 65
+                fut_lot = 65
+            nifty_fut = {
+                "token": str(nearest_fut_row.get("token", "")),
+                "symbol": str(nearest_fut_row.get("symbol", "")),
+                "lotsize": fut_lot,
+            }
             logger.info(
                 "Selected NIFTY Futures for index volume: %s (token=%s, exp=%s, lotsize=%d)",
-                self.nifty_fut_symbol, self.nifty_fut_token, nearest_fut_dt, self.nifty_fut_lotsize,
+                nifty_fut["symbol"], nifty_fut["token"], nearest_fut_dt, fut_lot,
             )
 
-        self.nfo_options.clear()
-        self.strikes_by_name.clear()
-        self.expiry_by_name.clear()
-        self.lotsize_by_name.clear()
-        self.token_to_opt.clear()
+        nfo_options: Dict[Tuple[str, float, str], Dict] = {}
+        strikes_by_name: Dict[str, List[float]] = {}
+        expiry_by_name: Dict[str, str] = {}
+        lotsize_by_name: Dict[str, int] = {}
         for name, items in nfo_candidates.items():
             nearest_exp = min(x[0] for x in items)
-            self.expiry_by_name[name] = nearest_exp.strftime("%d %b")
+            expiry_by_name[name] = nearest_exp.strftime("%d %b")
             strike_set = set()
             for exp_dt, row in items:
                 if exp_dt != nearest_exp:
@@ -321,17 +404,59 @@ class SmartAPILiveClient:
                     strike = round(float(row.get("strike", 0)) / 100.0, 2)
                 except ValueError:
                     continue
-                if name not in self.lotsize_by_name:
+                if name not in lotsize_by_name:
                     try:
-                        self.lotsize_by_name[name] = int(row.get("lotsize", 1) or 1)
+                        lotsize_by_name[name] = int(row.get("lotsize", 1) or 1)
                     except ValueError:
-                        self.lotsize_by_name[name] = 1
-                tok = str(row.get("token", ""))
-                self.nfo_options[(name, strike, opt_type)] = row
-                self.token_to_opt[tok] = (name, strike, opt_type)
+                        lotsize_by_name[name] = 1
+                nfo_options[(name, strike, opt_type)] = {
+                    "token": str(row.get("token", "")),
+                    "symbol": sym,
+                    "lotsize": lotsize_by_name[name],
+                }
                 strike_set.add(strike)
             if strike_set:
-                self.strikes_by_name[name] = sorted(strike_set)
+                strikes_by_name[name] = sorted(strike_set)
+
+        self._apply_scrip_indexes(eq_tokens, nfo_options, strikes_by_name, expiry_by_name, lotsize_by_name, nifty_fut)
+        self._save_filtered_scrip_cache(
+            now_dt.isoformat(), eq_tokens, nfo_options, strikes_by_name, expiry_by_name, lotsize_by_name, nifty_fut
+        )
+
+    def _refresh_scrip_master_bg(self) -> None:
+        try:
+            resp = requests.get(SCRIP_MASTER_URL, timeout=(10, 45))
+            resp.raise_for_status()
+            tmp_path = SCRIP_MASTER_PATH.with_suffix(".tmp")
+            tmp_path.write_bytes(resp.content)
+            tmp_path.replace(SCRIP_MASTER_PATH)
+            self._parse_raw_scrip_master()
+            logger.info("Background scrip master refresh complete (%d bytes)", len(resp.content))
+        except Exception as exc:
+            logger.warning("Background scrip master refresh failed: %s", exc)
+
+    def _load_scrip_master(self) -> None:
+        """Load compact scrip cache immediately (~0.1s) and refresh 40MB master in background when stale."""
+        today_iso = datetime.now(IST).date().isoformat()
+        raw_exists = SCRIP_MASTER_PATH.exists()
+        raw_stale = (not raw_exists) or ((time.time() - SCRIP_MASTER_PATH.stat().st_mtime) >= 12 * 3600)
+
+        if self._load_filtered_scrip_cache(today_iso):
+            if raw_stale:
+                threading.Thread(target=self._refresh_scrip_master_bg, daemon=True, name="ScripMaster-Refresh").start()
+            return
+
+        if raw_exists:
+            self._parse_raw_scrip_master()
+            if raw_stale:
+                threading.Thread(target=self._refresh_scrip_master_bg, daemon=True, name="ScripMaster-Refresh").start()
+            return
+
+        resp = requests.get(SCRIP_MASTER_URL, timeout=(10, 45))
+        resp.raise_for_status()
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        SCRIP_MASTER_PATH.write_bytes(resp.content)
+        self._parse_raw_scrip_master()
 
     def _ingest_market_data_items(self, items: List[Dict]) -> None:
         now = time.time()
@@ -1024,6 +1149,29 @@ class SmartAPILiveClient:
             if not next_item:
                 if self._strategy_dirty_count > 0:
                     self._save_strategy_cache()
+                # When 9:15 scanner is caught up, prefetch ATM Option candles for ★/★★ & Top 15 rows
+                pref = None
+                with self._lock:
+                    for exch_p, tok_p, tf_p in list(self._option_prefetch_targets):
+                        ck_p = f"{exch_p}:{tok_p}:{tf_p}"
+                        c_hit = self.candles_cache.get(ck_p)
+                        p_ttl = 180.0 if _is_nse_market_open(now_ist) else 3600.0
+                        if not c_hit or len(c_hit[1]) <= 1 or (now - c_hit[0]) >= p_ttl:
+                            if (now - self._candle_fail_ts.get(ck_p, 0.0)) >= 15.0:
+                                pref = (exch_p, tok_p, tf_p, ck_p)
+                                break
+                if pref:
+                    exch_p, tok_p, tf_p, ck_p = pref
+                    p_candles = self._fetch_candles_rest(exch_p, tok_p, tf_p, is_chart=False)
+                    with self._lock:
+                        if p_candles:
+                            dv = int(self.quotes.get(tok_p, {}).get("volume", 0) or 0)
+                            self.candles_cache[ck_p] = (time.time(), p_candles, dv)
+                            self._candle_fail_ts.pop(ck_p, None)
+                        else:
+                            self._candle_fail_ts[ck_p] = time.time()
+                    self._stop_event.wait(0.25)
+                    continue
                 self._stop_event.wait(1.0)
                 continue
 
@@ -1084,14 +1232,66 @@ class SmartAPILiveClient:
                     if (sym, tf, "loser") not in self._strategy_cache:
                         self._strategy_cache[(sym, tf, "loser")] = (now_fail, {"matched": False, "side": "loser"})
 
-    def _get_candles(self, exchange: str, token: str, timeframe: str, fallback_ltp: float) -> List[Dict]:
+    def _enqueue_priority_candle(self, exchange: str, token: str, tf: str) -> None:
+        if not token or not self.smart_api:
+            return
+        cache_key = f"{exchange}:{token}:{tf}"
+        with self._lock:
+            self._chart_priority_until = time.time() + 2.5
+            if cache_key in self._priority_candle_inflight:
+                return
+            item = (exchange, token, tf)
+            try:
+                self._priority_candle_queue.remove(item)
+            except ValueError:
+                pass
+            self._priority_candle_queue.append(item)
+        self._priority_candle_event.set()
+
+    def _priority_candle_worker(self) -> None:
+        """LIFO background fetcher so the most recently hovered/clicked stock loads first without blocking WS."""
+        while not self._stop_event.is_set():
+            self._priority_candle_event.wait(0.5)
+            self._priority_candle_event.clear()
+            while not self._stop_event.is_set():
+                with self._lock:
+                    if not self._priority_candle_queue:
+                        break
+                    exch, tok, tf = self._priority_candle_queue.pop()
+                    cache_key = f"{exch}:{tok}:{tf}"
+                    if cache_key in self._priority_candle_inflight:
+                        continue
+                    self._priority_candle_inflight.add(cache_key)
+                try:
+                    now = time.time()
+                    if now < self._rate_limit_until:
+                        wait_s = min(1.5, max(0.2, self._rate_limit_until - now))
+                        self._stop_event.wait(wait_s)
+                    fetched = self._fetch_candles_rest(exch, tok, tf, is_chart=True)
+                    sym_name = ""
+                    with self._lock:
+                        if fetched:
+                            dv = int(self.quotes.get(tok, {}).get("volume", 0) or 0)
+                            self.candles_cache[cache_key] = (time.time(), fetched, dv)
+                            self._candle_fail_ts.pop(cache_key, None)
+                            if exch == "NSE" and tf == "5m":
+                                sym_name = self.token_to_eq.get(tok, "")
+                        else:
+                            self._candle_fail_ts[cache_key] = time.time()
+                    if fetched and sym_name:
+                        self._record_baseline_from_candles(sym_name, fetched, tf)
+                finally:
+                    with self._lock:
+                        self._priority_candle_inflight.discard(cache_key)
+
+    def _get_candles(self, exchange: str, token: str, timeframe: str, fallback_ltp: float, blocking: bool = True) -> List[Dict]:
         """Fetch historical 7-day candles without holding _lock and stitch live 1s Angel One WS OHLCV."""
         tf = normalize_timeframe(timeframe)
         cache_key = f"{exchange}:{token}:{tf}"
         now = time.time()
         now_ist = datetime.now(IST)
         is_open = _is_nse_market_open(now_ist)
-        ttl = (60.0 if tf in ("1m", "3m") else 120.0) if is_open else 300.0
+        ttl = (90.0 if tf in ("1m", "3m") else 180.0) if is_open else 3600.0
 
         need_fetch = False
         candles: List[Dict] = []
@@ -1107,9 +1307,13 @@ class SmartAPILiveClient:
                 last_fail = self._candle_fail_ts.get(cache_key, 0.0)
                 if (now - last_fail) >= 5.0 and now >= self._rate_limit_until:
                     need_fetch = True
-                elif cached:
+                if cached:
                     candles = [dict(c) for c in cached[1]]
                     fetch_day_vol = int(cached[2]) if len(cached) > 2 else 0
+
+        if need_fetch and not blocking:
+            self._enqueue_priority_candle(exchange, token, tf)
+            need_fetch = False
 
         if need_fetch:
             fetched = self._fetch_candles_rest(exchange, token, tf, is_chart=True)
@@ -1439,6 +1643,9 @@ class SmartAPILiveClient:
 
         pairs = collect_candidate_pairs(candles)
         if pairs:
+            atm_now = float((live_oc or {}).get("atm_strike", 0) or 0)
+            if atm_now > 0:
+                pairs = sorted(pairs, key=lambda p: (abs(float(p[0]) - atm_now), p[1]))
             self._nifty_oi_targets = pairs
 
         loaded_pairs = 0
@@ -1776,17 +1983,17 @@ class SmartAPILiveClient:
                 has_fno = (symbol in self.strikes_by_name) and bool(atm_opt_tok)
                 atm_opt_q = dict(self.quotes.get(atm_opt_tok, {"ltp": 0.0, "pct": 0.0})) if has_fno else {"ltp": 0.0, "pct": 0.0}
 
-        # Fetch missing REST history WITHOUT holding self._lock so live WS ticks keep updating every millisecond
-        nifty_candles = self._get_candles("NSE", nifty_tok, n_tf, nifty_q["ltp"]) if need_t1 else []
+        # Instant non-blocking dual-phase fetch: return warm cache or live tick in ~30ms; cold stocks fill via LIFO worker
+        nifty_candles = self._get_candles("NSE", nifty_tok, n_tf, nifty_q["ltp"], blocking=False) if need_t1 else []
         if need_t1 and self.nifty_fut_token and nifty_candles:
-            nifty_fut_candles = self._get_candles("NFO", self.nifty_fut_token, n_tf, nifty_q["ltp"])
+            nifty_fut_candles = self._get_candles("NFO", self.nifty_fut_token, n_tf, nifty_q["ltp"], blocking=False)
             if nifty_fut_candles:
                 vol_by_ts = {int(fc["time"]): int(fc.get("volume", 0)) for fc in nifty_fut_candles}
                 for c in nifty_candles:
                     if int(c.get("volume", 0)) == 0:
                         c["volume"] = vol_by_ts.get(int(c["time"]), 0)
-        spot_candles = self._get_candles("NSE", eq_tok, s_tf, eq_q["ltp"]) if need_t2 else []
-        atm_opt_candles = self._get_candles("NFO", atm_opt_tok, o_tf, atm_opt_q["ltp"]) if (need_t2 and has_fno) else []
+        spot_candles = self._get_candles("NSE", eq_tok, s_tf, eq_q["ltp"], blocking=False) if need_t2 else []
+        atm_opt_candles = self._get_candles("NFO", atm_opt_tok, o_tf, atm_opt_q["ltp"], blocking=False) if (need_t2 and has_fno) else []
 
         with self._lock:
             now_ist = datetime.now(IST)
@@ -2015,6 +2222,28 @@ class SmartAPILiveClient:
 
             gainer_rows = self._attach_strategy_flags(gainers, "gainer", scan_tf)
             loser_rows = self._attach_strategy_flags(losers, "loser", scan_tf)
+            # Queue ATM Option candle prefetch for ★/★★ matched rows + Top 15 visible rows so hover opens instantly
+            active_attached = loser_rows if side_norm == "loser" else gainer_rows
+            pref_targets: List[Tuple[str, str, str]] = []
+            seen_pref: set[str] = set()
+            pref_opt_type = "PE" if side_norm == "loser" else "CE"
+            for r_pref in active_attached:
+                is_top = int(r_pref.get("rank", 999)) <= 15
+                is_st = int(r_pref.get("stars", 0) or 0) >= 1
+                if not (is_top or is_st):
+                    continue
+                p_sym = r_pref["symbol"]
+                if p_sym in seen_pref:
+                    continue
+                p_atm, _, _ = self._get_atm_and_otm_strikes(p_sym, float(r_pref.get("ltp", 0) or 0))
+                if p_atm is None:
+                    continue
+                p_row = self.nfo_options.get((p_sym, p_atm, pref_opt_type), {})
+                p_tok = str(p_row.get("token", ""))
+                if p_tok:
+                    seen_pref.add(p_sym)
+                    pref_targets.append(("NFO", p_tok, o_tf))
+            self._option_prefetch_targets = pref_targets
             scanned_cnt = sum(
                 1 for x in gainers
                 if (x["symbol"], scan_tf, side_norm) in self._strategy_cache

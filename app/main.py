@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
@@ -83,6 +85,17 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="TradeWithRony - Angel One SmartAPI Terminal", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+@app.middleware("http")
+async def _static_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers.setdefault("Cache-Control", "public, max-age=604800")
+    return response
+
+
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -134,7 +147,7 @@ async def get_snapshot(
     nifty_view_dir: str = "auto",
     nifty_view_target: float = 0.0,
 ) -> Dict:
-    return await asyncio.to_thread(
+    snap = await asyncio.to_thread(
         engine.get_snapshot,
         index_name=index,
         symbol=symbol,
@@ -155,6 +168,11 @@ async def get_snapshot(
         nifty_view_dir=nifty_view_dir,
         nifty_view_target=nifty_view_target,
     )
+    for chart_section in ("nifty_index", "nifty_atm_option", "stock_spot", "stock_atm_option"):
+        sec = snap.get(chart_section)
+        if sec and sec.get("chart"):
+            sec["chart"] = _cap_chart_bars(sec["chart"], 500)
+    return snap
 
 
 @app.get("/api/settings", dependencies=[Depends(_check_basic_auth)])
@@ -188,16 +206,42 @@ async def update_settings(payload: SettingsPayload) -> Dict:
     return {"ok": True, "active_mode": mode, "status_message": msg}
 
 
+_CHART_SERIES_KEYS = (
+    "candles", "volume", "ema9", "ema20", "ema50",
+    "vwap", "supertrend", "bb_upper", "bb_mid", "bb_lower", "rsi14",
+)
+
+
+def _cap_chart_bars(chart_dict: Dict, max_bars: int = 500) -> Dict:
+    """Shallow-slice initial chart series to trailing max_bars for instant browser load."""
+    out: Dict = {"latest": chart_dict.get("latest", {})}
+    if "is_delta" in chart_dict:
+        out["is_delta"] = chart_dict["is_delta"]
+    for k in _CHART_SERIES_KEYS:
+        arr = chart_dict.get(k) or []
+        out[k] = arr[-max_bars:] if len(arr) > max_bars else arr
+    return out
+
+
 def _trim_chart_delta(chart_dict: Dict) -> Dict:
     """Keep only trailing 3 bars for lightweight 1s WebSocket ticks when full history was already sent."""
     out: Dict = {"is_delta": True, "latest": chart_dict.get("latest", {})}
-    for k in (
-        "candles", "volume", "ema9", "ema20", "ema50",
-        "vwap", "supertrend", "bb_upper", "bb_mid", "bb_lower", "rsi14",
-    ):
+    for k in _CHART_SERIES_KEYS:
         arr = chart_dict.get(k) or []
         out[k] = arr[-3:] if len(arr) > 3 else arr
     return out
+
+
+def _list_star_meta(rows: list) -> Dict[str, int]:
+    d_cnt = 0
+    s_cnt = 0
+    for r in rows:
+        stars = int(r.get("stars", 1 if r.get("star") else 0) or 0)
+        if stars >= 2:
+            d_cnt += 1
+        elif stars == 1:
+            s_cnt += 1
+    return {"total": len(rows), "double_stars": d_cnt, "single_stars": s_cnt}
 
 
 @app.websocket("/ws/live")
@@ -206,32 +250,48 @@ async def websocket_live(ws: WebSocket) -> None:
         await ws.close(code=1008)
         return
     await ws.accept()
+    qp = ws.query_params
+    def _qp_list(key: str, default: list[str]) -> list[str]:
+        raw = qp.get(key)
+        if raw is None:
+            return list(default)
+        return [x.strip() for x in raw.split(",") if x.strip()]
+
+    term_init = qp.get("terminal", "1")
+    if term_init not in ("1", "2", "all"):
+        term_init = "1"
+    try:
+        view_tgt_init = max(0.0, float(qp.get("nifty_view_target", "0") or 0.0))
+    except (TypeError, ValueError):
+        view_tgt_init = 0.0
+
     state: Dict = {
-        "index": "NIFTY F&O",
-        "symbol": "",
-        "side": "gainer",
-        "spot_tf": "5m",
-        "opt_tf": "5m",
-        "spot_candle_type": "candles",
-        "opt_candle_type": "candles",
-        "spot_indicators": ["ema9", "volume", "rsi14"],
-        "opt_indicators": ["volume"],
-        "terminal": "all",
-        "nifty_tf": "1m",
-        "nifty_candle_type": "candles",
-        "nifty_indicators": ["ema9", "volume"],
-        "nifty_opt_tf": "1m",
-        "nifty_opt_candle_type": "candles",
-        "nifty_opt_indicators": ["ema9", "volume"],
-        "nifty_view_dir": "auto",
-        "nifty_view_target": 0.0,
+        "index": qp.get("index", "NIFTY F&O"),
+        "symbol": qp.get("symbol", ""),
+        "side": "loser" if qp.get("side") == "loser" else "gainer",
+        "spot_tf": qp.get("spot_tf", "5m"),
+        "opt_tf": qp.get("opt_tf", "5m"),
+        "spot_candle_type": qp.get("spot_ct", "candles"),
+        "opt_candle_type": qp.get("opt_ct", "candles"),
+        "spot_indicators": _qp_list("spot_ind", ["ema9", "volume", "rsi14"]),
+        "opt_indicators": _qp_list("opt_ind", ["volume"]),
+        "terminal": term_init,
+        "nifty_tf": qp.get("nifty_tf", "1m"),
+        "nifty_candle_type": qp.get("nifty_ct", "candles"),
+        "nifty_indicators": _qp_list("nifty_ind", ["ema9", "volume"]),
+        "nifty_opt_tf": qp.get("nifty_opt_tf", "1m"),
+        "nifty_opt_candle_type": qp.get("nifty_opt_ct", "candles"),
+        "nifty_opt_indicators": _qp_list("nifty_opt_ind", ["ema9", "volume"]),
+        "nifty_view_dir": qp.get("nifty_view_dir", "auto"),
+        "nifty_view_target": view_tgt_init,
         "req_seq": 0,
     }
-    sent_keys = {"spot": "", "opt": "", "nifty": "", "nifty_opt": "", "nifty_sig": "", "t2_lists": ""}
+    sent_keys = {"spot": "", "opt": "", "nifty": "", "nifty_opt": "", "nifty_sig": "", "t2_lists": "", "meta": ""}
+    sent_strat_sigs: Dict[str, str] = {}
     send_lock = asyncio.Lock()
 
     def _build_snap(allow_delta: bool = True) -> Dict:
-        snap = engine.get_snapshot(
+        snap = dict(engine.get_snapshot(
             index_name=state["index"],
             symbol=state["symbol"],
             side=state["side"],
@@ -250,9 +310,18 @@ async def websocket_live(ws: WebSocket) -> None:
             nifty_opt_indicators=state["nifty_opt_indicators"],
             nifty_view_dir=state["nifty_view_dir"],
             nifty_view_target=state["nifty_view_target"],
-        )
+        ))
+
+        if allow_delta and sent_keys["meta"] == "1":
+            snap.pop("available_indices", None)
+            snap.pop("available_indices_meta", None)
+        else:
+            sent_keys["meta"] = "1"
+
         nf = snap.get("nifty_index")
         if nf and nf.get("chart"):
+            nf = dict(nf)
+            snap["nifty_index"] = nf
             nf_c = nf["chart"].get("candles") or []
             nf_head = int(nf_c[0]["time"]) if nf_c else 0
             nf_hist = 1 if len(nf_c) > 5 else 0
@@ -260,6 +329,7 @@ async def websocket_live(ws: WebSocket) -> None:
             if allow_delta and sent_keys["nifty"] == n_key:
                 nf["chart"] = _trim_chart_delta(nf["chart"])
             else:
+                nf["chart"] = _cap_chart_bars(nf["chart"], 500)
                 sent_keys["nifty"] = n_key
             sig_obj = nf.get("signals")
             if sig_obj:
@@ -272,6 +342,8 @@ async def websocket_live(ws: WebSocket) -> None:
 
         n_op = snap.get("nifty_atm_option")
         if n_op:
+            n_op = dict(n_op)
+            snap["nifty_atm_option"] = n_op
             if not n_op.get("has_data", True):
                 sent_keys["nifty_opt"] = f"{snap.get('mode')}|NIFTY|NO_DATA"
             elif n_op.get("chart"):
@@ -282,10 +354,13 @@ async def websocket_live(ws: WebSocket) -> None:
                 if allow_delta and sent_keys["nifty_opt"] == no_key:
                     n_op["chart"] = _trim_chart_delta(n_op["chart"])
                 else:
+                    n_op["chart"] = _cap_chart_bars(n_op["chart"], 500)
                     sent_keys["nifty_opt"] = no_key
 
         sp = snap.get("stock_spot")
         if sp and sp.get("chart"):
+            sp = dict(sp)
+            snap["stock_spot"] = sp
             sp_c = sp["chart"].get("candles") or []
             sp_head = int(sp_c[0]["time"]) if sp_c else 0
             sp_hist = 1 if len(sp_c) > 5 else 0
@@ -293,10 +368,13 @@ async def websocket_live(ws: WebSocket) -> None:
             if allow_delta and sent_keys["spot"] == s_key:
                 sp["chart"] = _trim_chart_delta(sp["chart"])
             else:
+                sp["chart"] = _cap_chart_bars(sp["chart"], 500)
                 sent_keys["spot"] = s_key
 
         op = snap.get("stock_atm_option")
         if op:
+            op = dict(op)
+            snap["stock_atm_option"] = op
             if not op.get("has_data", True):
                 sent_keys["opt"] = f"{snap.get('mode')}|{op.get('symbol')}|NO_DATA"
             elif op.get("chart"):
@@ -307,23 +385,51 @@ async def websocket_live(ws: WebSocket) -> None:
                 if allow_delta and sent_keys["opt"] == o_key:
                     op["chart"] = _trim_chart_delta(op["chart"])
                 else:
+                    op["chart"] = _cap_chart_bars(op["chart"], 500)
                     sent_keys["opt"] = o_key
 
-        if allow_delta and isinstance(snap.get("gainers"), list) and isinstance(snap.get("losers"), list):
+        if isinstance(snap.get("gainers"), list) and isinstance(snap.get("losers"), list):
+            g_all = snap["gainers"]
+            l_all = snap["losers"]
+            snap["gainers_meta"] = _list_star_meta(g_all)
+            snap["losers_meta"] = _list_star_meta(l_all)
+            active_side = "loser" if snap.get("selected_side") == "loser" else "gainer"
+            active_rows = l_all if active_side == "loser" else g_all
+
             list_sig = repr((
                 snap.get("selected_index"),
                 snap.get("selected_symbol"),
-                snap.get("selected_side"),
+                active_side,
                 snap.get("scan_progress"),
-                [(r["symbol"], r["ltp"], r["pct"], r.get("stars", 0)) for r in snap["gainers"]],
-                [(r["symbol"], r["ltp"], r["pct"], r.get("stars", 0)) for r in snap["losers"]],
+                snap["gainers_meta"],
+                snap["losers_meta"],
+                [(r["symbol"], r["ltp"], r["pct"], r.get("stars", 0)) for r in active_rows],
             ))
-            if sent_keys["t2_lists"] == list_sig:
-                snap.pop("gainers", None)
-                snap.pop("losers", None)
+            # Always drop inactive tab array (tab counts remain live via *_meta)
+            snap.pop("gainers", None)
+            snap.pop("losers", None)
+            if allow_delta and sent_keys["t2_lists"] == list_sig:
                 snap["lists_unchanged"] = True
             else:
                 sent_keys["t2_lists"] = list_sig
+                slim_rows = []
+                for r in active_rows:
+                    st_obj = r.get("strategy")
+                    sym_k = f"{active_side}|{r['symbol']}"
+                    st_sig = repr((
+                        r.get("stars", 0),
+                        (st_obj or {}).get("first_date"),
+                        (st_obj or {}).get("oi_confirmed"),
+                        (st_obj or {}).get("waiting_919"),
+                        (st_obj or {}).get("call_otm3_oi_sum"),
+                        (st_obj or {}).get("put_otm3_oi_sum"),
+                    )) if st_obj else ""
+                    if st_obj and sent_strat_sigs.get(sym_k) != st_sig:
+                        sent_strat_sigs[sym_k] = st_sig
+                        slim_rows.append(r)
+                    else:
+                        slim_rows.append({k: v for k, v in r.items() if k != "strategy"})
+                snap["active_side_rows"] = slim_rows
         return snap
 
     async def _safe_send(allow_delta: bool = True) -> bool:
@@ -336,7 +442,7 @@ async def websocket_live(ws: WebSocket) -> None:
                 snap["seq"] = seq
                 if ws.client_state != WebSocketState.CONNECTED:
                     return False
-                await ws.send_json(snap)
+                await ws.send_text(json.dumps(snap, separators=(",", ":")))
                 return True
         except (WebSocketDisconnect, RuntimeError):
             return False

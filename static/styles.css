@@ -208,12 +208,25 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
+  padding: 4px 8px;
   font-size: 10.5px;
   font-weight: 600;
   color: #1d6ce0;
   background: #eff6ff;
   border-bottom: 1px solid #dbeafe;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.hint-text {
+  white-space: nowrap;
+}
+
+.hint-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -222,10 +235,10 @@ html, body {
   height: 6px;
   border-radius: 50%;
   background: #1d6ce0;
+  flex-shrink: 0;
 }
 
 .scan-progress-pill {
-  margin-left: auto;
   font-size: 10px;
   font-weight: 700;
   color: #1e40af;
@@ -2028,5 +2041,164 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
   .term-tab {
     flex: 1;
     justify-content: center;
+  }
+}
+
+/* ============================================================================
+   SPEED POLISH: ★ ONLY FILTER PILL & EXACT 100vh NO-SCROLL FIT (DESKTOP XL+)
+   ============================================================================ */
+.hover-toggle-btn {
+  border: 1px solid #cbd5e1;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.3;
+  transition: all 0.12s ease;
+  white-space: nowrap;
+}
+
+.hover-toggle-btn:hover {
+  border-color: #94a3b8;
+  color: #1e293b;
+}
+
+.hover-toggle-btn.active {
+  background: #1d6ce0;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+
+.star-filter-btn {
+  border: 1px solid #fbbf24;
+  background: #fffbeb;
+  color: #b45309;
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 1px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.3;
+  transition: all 0.12s ease;
+  white-space: nowrap;
+}
+
+.star-filter-btn:hover {
+  background: #fef3c7;
+}
+
+.star-filter-btn.active {
+  background: #f59e0b;
+  border-color: #d97706;
+  color: #ffffff;
+}
+
+@media (min-width: 1200px) {
+  html,
+  body {
+    height: 100%;
+  }
+
+  .terminal-shell {
+    height: 100vh;
+    min-height: 100vh;
+    overflow: hidden;
+  }
+
+  .main-workspace-bs {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* Terminal 1 exact viewport fit (X-axis always visible!) */
+  #terminal-1-view > div {
+    height: 100%;
+    min-height: 0;
+  }
+
+  .t1-chart-card,
+  .t1-right-col {
+    height: 100%;
+    min-height: 0;
+    max-height: none;
+  }
+
+  .t1-oc-card .stock-simple-oc th {
+    padding: 3px 8px;
+    font-size: 11.5px;
+  }
+
+  .t1-oc-card .stock-simple-oc td {
+    padding: 2.5px 8px;
+    font-size: 12.5px;
+  }
+
+  .t1-oc-card .stock-oc-sum {
+    padding: 3.5px 8px;
+    font-size: 11px;
+  }
+
+  /* Terminal 2 exact viewport fit (3-OTM Price & OI Sum always visible!) */
+  #terminal-2-view > div,
+  #sidebar-col,
+  #right-col {
+    height: 100%;
+    min-height: 0;
+  }
+
+  #terminal-2-view .sidebar {
+    position: static;
+    height: 100%;
+    max-height: none;
+  }
+
+  #terminal-2-view .charts-row-bs {
+    flex: 1 1 0;
+    min-height: 0;
+  }
+
+  #terminal-2-view .charts-row-bs > div {
+    height: 100%;
+    min-height: 0;
+  }
+
+  #terminal-2-view .charts-row-bs .chart-stack-wrap {
+    flex: 1 1 0;
+    height: auto;
+    min-height: 0;
+  }
+
+  #terminal-2-view .rsi-pane-wrap {
+    flex: 0 0 60px;
+    height: 60px;
+  }
+
+  #terminal-2-view .option-chains-row-bs {
+    flex: 0 0 auto;
+  }
+
+  #terminal-2-view .stock-simple-oc th {
+    padding: 3px 8px;
+    font-size: 12px;
+  }
+
+  #terminal-2-view .stock-simple-oc td {
+    padding: 2px 8px;
+    font-size: 13px;
+  }
+
+  #terminal-2-view .stock-oc-sum {
+    padding: 4px 8px;
+    font-size: 12px;
+    margin-top: 2px;
+  }
+
+  /* Allow full-screen charts-only mode to override compact spacing cleanly */
+  body.charts-only-mode .terminal-shell {
+    overflow: hidden;
   }
 }

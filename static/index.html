@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TradeWithRony — Angel One SmartAPI Live Terminal</title>
   <link rel="stylesheet" href="/static/vendor/bootstrap.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=35" />
+  <link rel="stylesheet" href="/static/styles.css?v=38" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -237,8 +237,13 @@
             <button class="side-tab tab-loser" id="tab-loser" type="button">ALL LOSER</button>
           </div>
           <div class="hover-hint-bar">
-            <span class="hover-dot"></span> Click to open &bull; <span class="hint-star">&#9733;</span> 9:15 &bull; <span class="hint-star-double">&#9733;&#9733;</span> + Opt OI
-            <span id="scan-progress-pill" class="scan-progress-pill hidden"></span>
+            <span class="hover-dot"></span>
+            <span class="hint-text"><span class="hint-star">&#9733;</span>9:15 <span class="hint-star-double">&#9733;&#9733;</span>+OI</span>
+            <span class="hint-actions">
+              <button type="button" id="btn-hover-toggle" class="hover-toggle-btn active" title="Auto-open stock when hovering mouse arrow (click to toggle)">Hover</button>
+              <button type="button" id="btn-star-filter" class="star-filter-btn" title="Show only ★ and ★★ strategy matched stocks">&#9733; Only</button>
+              <span id="scan-progress-pill" class="scan-progress-pill hidden"></span>
+            </span>
           </div>
           <div class="stock-table-head">
             <span>#</span>
@@ -488,6 +493,6 @@
   <script src="/static/vendor/bootstrap.bundle.min.js"></script>
   <script src="/static/drawings.js?v=3"></script>
   <script src="/static/nifty_signals.js?v=3"></script>
-  <script src="/static/app.js?v=38"></script>
+  <script src="/static/app.js?v=40"></script>
 </body>
 </html>
