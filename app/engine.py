@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Dict, Tuple
 
 from app.config import has_smartapi_credentials
 from app.market_simulator import MarketSimulator
 from app.smartapi_client import SmartAPILiveClient
+
+logger = logging.getLogger("tradewithrony.engine")
 
 
 class MarketEngine:
@@ -31,6 +34,7 @@ class MarketEngine:
                     return self.active_mode, self.status_message
                 self.active_mode = "simulation"
                 self.status_message = f"Fallback to 1s Simulation ({msg})"
+                logger.warning("SmartAPI live login failed — falling back to SIMULATION mode: %s", msg)
                 return self.active_mode, self.status_message
             self.live_client.stop()
             self.active_mode = "simulation"

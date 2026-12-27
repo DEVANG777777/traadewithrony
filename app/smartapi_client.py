@@ -1762,6 +1762,8 @@ class SmartAPILiveClient:
                 if dirty_count > 0 and last_exp:
                     self._save_nifty_oi_cache(last_exp)
                     dirty_count = 0
+                if market_open:
+                    self._refresh_nifty_signal_bg()
                 self._stop_event.wait(1.5)
                 continue
 
@@ -1775,8 +1777,54 @@ class SmartAPILiveClient:
                 if dirty_count >= 6:
                     self._save_nifty_oi_cache(exp)
                     dirty_count = 0
+                if market_open:
+                    self._refresh_nifty_signal_bg()
             else:
                 self._stop_event.wait(0.9)
+
+    def _refresh_nifty_signal_bg(self) -> None:
+        """Keep 1m Nifty signal cache fresh even when browser T1/T3 windows are closed."""
+        try:
+            now_ist = datetime.now(IST)
+            if not _is_nse_market_open(now_ist):
+                return
+            n_tok = INDEX_TOKENS["NIFTY 50"]["token"]
+            with self._lock:
+                nifty_ltp = float(self.quotes.get(n_tok, {}).get("ltp") or 0.0)
+                if nifty_ltp <= 0:
+                    return
+                raw_entry = self.candles_cache.get(f"NSE:{n_tok}:1m")
+                if not raw_entry or not raw_entry[1]:
+                    return
+                nifty_candles = [dict(c) for c in raw_entry[1]]
+                live_oc = self._build_4col_option_chain("NIFTY", nifty_ltp)
+            oi_by_time, oi_status = self._build_nifty_oi_by_time(nifty_candles, "1m", live_oc)
+            sigs = evaluate_nifty_ema9_oi_signals(
+                nifty_candles,
+                oi_by_time,
+                timeframe="1m",
+                is_market_open=True,
+                oi_status=oi_status,
+                view_dir="auto",
+                view_target=None,
+            )
+            last_nc = nifty_candles[-1] if nifty_candles else {}
+            sig_cache_key = (
+                len(nifty_candles),
+                last_nc.get("time"),
+                last_nc.get("close"),
+                last_nc.get("volume"),
+                oi_status.get("loaded"),
+                oi_status.get("total"),
+                live_oc.get("call_otm3_oi_sum"),
+                live_oc.get("put_otm3_oi_sum"),
+                "auto",
+                0.0,
+            )
+            with self._lock:
+                self._nifty_sig_cache["1m"] = (sig_cache_key, sigs)
+        except Exception as exc:
+            logger.warning("Background Nifty signal refresh failed: %s", _redact_secrets(str(exc)))
 
     def _build_nifty_oi_by_time(
         self,
@@ -2543,20 +2591,25 @@ class SmartAPILiveClient:
                                     "lot_size": n_ls,
                                 }
 
-            # Nifty latest signal from cache (no recalculation)
+            # Nifty signal from cache: ONLY active_trade (never stale closed latest_signal)
             sig_entry = self._nifty_sig_cache.get("1m") or (next(iter(self._nifty_sig_cache.values()), None))
             if sig_entry and isinstance(sig_entry[1], dict):
                 ns = sig_entry[1]
-                cand = ns.get("active_trade") or ns.get("latest_signal")
+                cand = ns.get("active_trade")
                 if cand and isinstance(cand, dict):
                     nifty_signal = dict(cand)
 
-            # Strategy ★ / ★★ matches from RAM cache for today
+            # Strategy ★ / ★★ matches from RAM cache for today (strict ISO date comparison)
             for (sym, _tf, side_k), (_ts, strat) in self._strategy_cache.items():
                 if not isinstance(strat, dict) or not strat.get("matched"):
                     continue
-                f_date = str(strat.get("first_date") or "")
-                if f_date and f_date != today_iso:
+                f_iso = str(strat.get("first_date_iso") or "")
+                if not f_iso and strat.get("first_time"):
+                    try:
+                        f_iso = datetime.fromtimestamp(int(strat["first_time"]), tz=IST).date().isoformat()
+                    except Exception:
+                        f_iso = ""
+                if f_iso != today_iso:
                     continue
                 stars = int(strat.get("stars") or (2 if strat.get("oi_confirmed") else 1))
                 ltp_s = stock_ltps.get(sym, 0.0)

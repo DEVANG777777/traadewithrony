@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict
@@ -20,7 +22,10 @@ from starlette.websockets import WebSocketState
 
 from app.config import BASE_DIR, get_settings, save_settings_to_env
 from app.engine import engine
-from app.paper_engine import paper_engine
+from app.paper_engine import get_paper_engine
+
+logger = logging.getLogger("tradewithrony.main")
+_last_ticker_err_ts: float = 0.0
 
 STATIC_DIR = BASE_DIR / "static"
 security = HTTPBasic(auto_error=False)
@@ -67,17 +72,31 @@ def _verify_ws_auth(ws: WebSocket) -> bool:
 
 async def _market_ticker_loop() -> None:
     """Tick the market engine and Paper Trading Auto-Bot every 1.0 second cleanly."""
+    global _last_ticker_err_ts
     while True:
         try:
             engine.tick()
-            await asyncio.to_thread(lambda: paper_engine.step(engine.get_paper_feed()))
+            feed = await asyncio.to_thread(engine.get_paper_feed)
+            pe = get_paper_engine(str(feed.get("mode", engine.active_mode)))
+            await asyncio.to_thread(pe.step, feed)
         except Exception:
-            pass
+            now_t = time.time()
+            if now_t - _last_ticker_err_ts >= 30.0:
+                _last_ticker_err_ts = now_t
+                logger.exception("Market ticker / paper step error")
         await asyncio.sleep(1.0)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    cfg = get_settings()
+    if cfg.get("APP_HOST", "127.0.0.1") not in ("127.0.0.1", "localhost") and not (
+        cfg.get("APP_AUTH_USER") and cfg.get("APP_AUTH_PASS")
+    ):
+        logger.warning(
+            "SECURITY WARNING: APP_HOST=%s without APP_AUTH_USER/APP_AUTH_PASS configured!",
+            cfg.get("APP_HOST"),
+        )
     task = asyncio.create_task(_market_ticker_loop())
     try:
         yield
@@ -188,6 +207,7 @@ class PaperAccountSettingsPayload(BaseModel):
     spot_target_pct: float | None = None
     max_open_trades: int | None = None
     daily_loss_limit: float | None = None
+    entry_cutoff_time: str | None = None
     auto_square_off_time: str | None = None
     include_charges: bool | None = None
     slippage_pct: float | None = None
@@ -201,9 +221,16 @@ class PaperSquareOffPayload(BaseModel):
     account_id: str | None = None
 
 
+def _active_paper_engine(mode: str | None = None):
+    if mode in ("live", "simulation"):
+        return get_paper_engine(mode)
+    return get_paper_engine(engine.active_mode)
+
+
 @app.get("/api/paper/state", dependencies=[Depends(_check_basic_auth)])
-async def paper_state() -> Dict:
+async def paper_state(mode: str | None = None) -> Dict:
     feed = await asyncio.to_thread(engine.get_paper_feed)
+    pe = _active_paper_engine(mode)
     meta = {
         "mode": feed.get("mode", engine.active_mode),
         "market_open": bool(feed.get("market_open", False)),
@@ -211,49 +238,54 @@ async def paper_state() -> Dict:
         "dstar_match_count": sum(1 for m in (feed.get("stock_matches") or []) if int(m.get("stars") or 0) >= 2),
         "has_nifty_signal": bool(feed.get("nifty_signal")),
     }
-    return await asyncio.to_thread(paper_engine.get_state, meta)
+    return await asyncio.to_thread(pe.get_state, meta)
 
 
 @app.post("/api/paper/account/{account_id}/settings", dependencies=[Depends(_check_basic_auth)])
-async def paper_update_account(account_id: str, payload: PaperAccountSettingsPayload) -> Dict:
+async def paper_update_account(account_id: str, payload: PaperAccountSettingsPayload, mode: str | None = None) -> Dict:
     updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    pe = _active_paper_engine(mode)
     try:
-        return await asyncio.to_thread(paper_engine.update_account_settings, account_id, updates)
+        return await asyncio.to_thread(pe.update_account_settings, account_id, updates)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.post("/api/paper/account/{account_id}/reset", dependencies=[Depends(_check_basic_auth)])
-async def paper_reset_account(account_id: str, payload: PaperResetPayload | None = None) -> Dict:
+async def paper_reset_account(account_id: str, payload: PaperResetPayload | None = None, mode: str | None = None) -> Dict:
     cap = payload.starting_capital if payload else None
+    pe = _active_paper_engine(mode)
     try:
-        return await asyncio.to_thread(paper_engine.reset_account, account_id, cap)
+        return await asyncio.to_thread(pe.reset_account, account_id, cap)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.post("/api/paper/position/{pos_id}/exit", dependencies=[Depends(_check_basic_auth)])
-async def paper_exit_position(pos_id: int) -> Dict:
+async def paper_exit_position(pos_id: int, mode: str | None = None) -> Dict:
+    pe = _active_paper_engine(mode)
     try:
-        return await asyncio.to_thread(paper_engine.exit_position, pos_id)
+        return await asyncio.to_thread(pe.exit_position, pos_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.post("/api/paper/square-off-all", dependencies=[Depends(_check_basic_auth)])
-async def paper_square_off_all(payload: PaperSquareOffPayload | None = None) -> Dict:
+async def paper_square_off_all(payload: PaperSquareOffPayload | None = None, mode: str | None = None) -> Dict:
     acc_id = payload.account_id if payload else None
-    return await asyncio.to_thread(paper_engine.square_off_all, acc_id)
+    pe = _active_paper_engine(mode)
+    return await asyncio.to_thread(pe.square_off_all, acc_id)
 
 
 @app.get("/api/paper/account/{account_id}/csv", dependencies=[Depends(_check_basic_auth)])
-async def paper_export_csv(account_id: str) -> Response:
-    csv_text = await asyncio.to_thread(paper_engine.export_csv, account_id)
+async def paper_export_csv(account_id: str, mode: str | None = None) -> Response:
+    pe = _active_paper_engine(mode)
+    csv_text = await asyncio.to_thread(pe.export_csv, account_id)
     safe_name = "".join(c for c in account_id if c.isalnum() or c in ("_", "-")) or "all"
     return Response(
         content=csv_text,
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="paper_trades_{safe_name}.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="paper_trades_{pe.db_mode}_{safe_name}.csv"'},
     )
 
 

@@ -21,7 +21,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.config import DATA_DIR
 
 IST = timezone(timedelta(hours=5, minutes=30))
-PAPER_DB_PATH = DATA_DIR / "paper_trading.db"
+LIVE_PAPER_DB_PATH = DATA_DIR / "paper_trading_live.db"
+SIM_PAPER_DB_PATH = DATA_DIR / "paper_trading_sim.db"
+PAPER_DB_PATH = LIVE_PAPER_DB_PATH
 
 DEFAULT_ACCOUNTS: List[Dict[str, Any]] = [
     {
@@ -40,6 +42,7 @@ DEFAULT_ACCOUNTS: List[Dict[str, Any]] = [
         "spot_target_pct": 0.70,
         "max_open_trades": 1,
         "daily_loss_limit": 5000.0,
+        "entry_cutoff_time": "15:00",
         "auto_square_off_time": "15:15",
         "include_charges": 1,
         "slippage_pct": 0.10,
@@ -60,6 +63,7 @@ DEFAULT_ACCOUNTS: List[Dict[str, Any]] = [
         "spot_target_pct": 1.00,
         "max_open_trades": 3,
         "daily_loss_limit": 3000.0,
+        "entry_cutoff_time": "10:30",
         "auto_square_off_time": "15:15",
         "include_charges": 1,
         "slippage_pct": 0.10,
@@ -80,6 +84,7 @@ DEFAULT_ACCOUNTS: List[Dict[str, Any]] = [
         "spot_target_pct": 1.00,
         "max_open_trades": 3,
         "daily_loss_limit": 3000.0,
+        "entry_cutoff_time": "10:30",
         "auto_square_off_time": "15:15",
         "include_charges": 1,
         "slippage_pct": 0.10,
@@ -136,9 +141,10 @@ def _calc_unrealized(direction: str, entry_price: float, ltp: float, qty: int) -
 class PaperTradingEngine:
     """Thread-safe SQLite-backed Auto-Bot Paper Trading Engine."""
 
-    def __init__(self, db_path: Path = PAPER_DB_PATH) -> None:
+    def __init__(self, db_path: Path = PAPER_DB_PATH, db_mode: str = "live") -> None:
         self._lock = threading.RLock()
         self.db_path = Path(db_path)
+        self.db_mode = "simulation" if str(db_mode).lower() == "simulation" else "live"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._last_step_ts: float = 0.0
         self._init_db()
@@ -173,6 +179,7 @@ class PaperTradingEngine:
                     spot_target_pct REAL NOT NULL DEFAULT 1.00,
                     max_open_trades INTEGER NOT NULL DEFAULT 3,
                     daily_loss_limit REAL NOT NULL DEFAULT 3000.0,
+                    entry_cutoff_time TEXT NOT NULL DEFAULT '10:30',
                     auto_square_off_time TEXT NOT NULL DEFAULT '15:15',
                     include_charges INTEGER NOT NULL DEFAULT 1,
                     slippage_pct REAL NOT NULL DEFAULT 0.10,
@@ -255,6 +262,10 @@ class PaperTradingEngine:
                 );
                 """
             )
+            cols = {r["name"] for r in con.execute("PRAGMA table_info(paper_accounts)").fetchall()}
+            if "entry_cutoff_time" not in cols:
+                con.execute("ALTER TABLE paper_accounts ADD COLUMN entry_cutoff_time TEXT NOT NULL DEFAULT '10:30'")
+                con.execute("UPDATE paper_accounts SET entry_cutoff_time = '15:00' WHERE account_id = 'nifty_signal'")
             now_s = _fmt_ts(_now_ist())
             for acc in DEFAULT_ACCOUNTS:
                 con.execute(
@@ -263,16 +274,16 @@ class PaperTradingEngine:
                         account_id, label, short_label, description, enabled, trade_mode,
                         starting_capital, cash_balance, per_trade_capital, option_lots,
                         sl_pct, target_pct, spot_sl_pct, spot_target_pct,
-                        max_open_trades, daily_loss_limit, auto_square_off_time,
+                        max_open_trades, daily_loss_limit, entry_cutoff_time, auto_square_off_time,
                         include_charges, slippage_pct, kill_switched_date, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
                     """,
                     (
                         acc["account_id"], acc["label"], acc["short_label"], acc["description"],
                         acc["enabled"], acc["trade_mode"], acc["starting_capital"], acc["starting_capital"],
                         acc["per_trade_capital"], acc["option_lots"], acc["sl_pct"], acc["target_pct"],
                         acc["spot_sl_pct"], acc["spot_target_pct"], acc["max_open_trades"],
-                        acc["daily_loss_limit"], acc["auto_square_off_time"],
+                        acc["daily_loss_limit"], acc["entry_cutoff_time"], acc["auto_square_off_time"],
                         acc["include_charges"], acc["slippage_pct"], now_s,
                     ),
                 )
@@ -506,20 +517,24 @@ class PaperTradingEngine:
         )
         return instrument
 
-    def step(self, feed: Dict[str, Any]) -> None:
+    def step(self, feed: Dict[str, Any], now_override: Optional[datetime] = None) -> None:
         """Advance virtual positions & Auto-Bot entries from in-memory market feed (non-blocking)."""
         now_t = time.time()
-        if now_t - self._last_step_ts < 0.85:
+        if now_override is None and now_t - self._last_step_ts < 0.85:
             return
         self._last_step_ts = now_t
 
         if not feed:
             return
-        now_dt = _now_ist()
+        now_dt = now_override.astimezone(IST) if now_override is not None else _now_ist()
         trade_date = now_dt.date().isoformat()
         mode = str(feed.get("mode", "simulation"))
+        # Strict mode isolation: never apply live prices to simulation DB or vice versa
+        if mode != self.db_mode:
+            return
         market_open = bool(feed.get("market_open", False))
         allow_auto_entries = market_open if mode == "live" else True
+        now_hm = (now_dt.hour, now_dt.minute)
         quotes_eq: Dict[str, float] = feed.get("stock_ltps") or {}
         quotes_opt: Dict[str, Dict[str, Any]] = feed.get("stock_options") or {}
         nifty_spot = float(feed.get("nifty_ltp") or 0.0)
@@ -598,14 +613,23 @@ class PaperTradingEngine:
 
             # 3. Auto-entry signals (only during NSE hours in Live mode; anytime in Simulation mode)
             if allow_auto_entries:
-                # Strategy A: T1 Nifty Signal
+                # Strategy A: T1 Nifty Signal (active_trade only, before square-off & cutoff time)
                 acc_n = accounts.get("nifty_signal")
                 if acc_n and int(acc_n["enabled"]) and nifty_sig:
+                    n_sq = _parse_hhmm(acc_n["auto_square_off_time"], (15, 15))
+                    n_cut = _parse_hhmm(acc_n["entry_cutoff_time"], (15, 0))
+                    n_time_ok = True if mode == "simulation" else (now_hm < n_sq and now_hm <= n_cut)
                     sig_side = str(nifty_sig.get("side", "")).upper()
+                    sig_status = str(nifty_sig.get("status") or "OPEN").upper()
                     sig_ts = int(nifty_sig.get("time") or 0)
                     sig_dt_iso = datetime.fromtimestamp(sig_ts, tz=IST).date().isoformat() if sig_ts > 0 else trade_date
-                    # Avoid stale old-day signals
-                    if sig_side in ("LONG", "SHORT") and (mode == "simulation" or sig_dt_iso == trade_date):
+                    # Never enter closed/stale signals
+                    if (
+                        n_time_ok
+                        and sig_side in ("LONG", "SHORT")
+                        and sig_status in ("OPEN", "ACTIVE")
+                        and (mode == "simulation" or sig_dt_iso == trade_date)
+                    ):
                         sig_key = f"NIFTY_{sig_ts}_{sig_side}"
                         t_mode = str(acc_n["trade_mode"])
                         want_spot = t_mode in ("spot", "both")
@@ -638,6 +662,10 @@ class PaperTradingEngine:
                 for acc_id, min_stars in (("stock_star", 1), ("stock_dstar", 2)):
                     acc_s = accounts.get(acc_id)
                     if not acc_s or not int(acc_s["enabled"]):
+                        continue
+                    s_sq = _parse_hhmm(acc_s["auto_square_off_time"], (15, 15))
+                    s_cut = _parse_hhmm(acc_s["entry_cutoff_time"], (10, 30))
+                    if mode == "live" and not (now_hm < s_sq and now_hm <= s_cut):
                         continue
                     t_mode = str(acc_s["trade_mode"])
                     want_spot = t_mode in ("spot", "both")
@@ -730,6 +758,9 @@ class PaperTradingEngine:
             spot_tgt = max(0.2, min(50.0, float(updates.get("spot_target_pct", row["spot_target_pct"]))))
             max_open = max(1, min(20, int(updates.get("max_open_trades", row["max_open_trades"]))))
             daily_lim = max(0.0, min(5000000.0, float(updates.get("daily_loss_limit", row["daily_loss_limit"]))))
+            cut_default = (15, 0) if account_id == "nifty_signal" else (10, 30)
+            cut_h, cut_m = _parse_hhmm(str(updates.get("entry_cutoff_time", row["entry_cutoff_time"])).strip(), cut_default)
+            cut_time = f"{cut_h:02d}:{cut_m:02d}"
             sq_time = str(updates.get("auto_square_off_time", row["auto_square_off_time"])).strip()
             sq_h, sq_m = _parse_hhmm(sq_time, (15, 15))
             sq_time = f"{sq_h:02d}:{sq_m:02d}"
@@ -740,13 +771,13 @@ class PaperTradingEngine:
                 UPDATE paper_accounts SET
                     enabled = ?, trade_mode = ?, per_trade_capital = ?, option_lots = ?,
                     sl_pct = ?, target_pct = ?, spot_sl_pct = ?, spot_target_pct = ?,
-                    max_open_trades = ?, daily_loss_limit = ?, auto_square_off_time = ?,
+                    max_open_trades = ?, daily_loss_limit = ?, entry_cutoff_time = ?, auto_square_off_time = ?,
                     include_charges = ?, slippage_pct = ?, updated_at = ?
                 WHERE account_id = ?
                 """,
                 (
                     enabled, t_mode, per_trade, lots, sl_pct, tgt_pct, spot_sl, spot_tgt,
-                    max_open, daily_lim, sq_time, inc_chg, slip, _fmt_ts(_now_ist()), account_id,
+                    max_open, daily_lim, cut_time, sq_time, inc_chg, slip, _fmt_ts(_now_ist()), account_id,
                 ),
             )
             self._log_event(con, account_id, "CONFIG", f"Updated: Auto={'ON' if enabled else 'OFF'}, Mode={t_mode.upper()}, Lots={lots}")
@@ -839,7 +870,8 @@ class PaperTradingEngine:
         with self._lock, self._conn() as con:
             acc_rows = con.execute("SELECT * FROM paper_accounts").fetchall()
             pos_rows = con.execute("SELECT * FROM paper_positions ORDER BY id DESC").fetchall()
-            trade_rows = con.execute("SELECT * FROM paper_trades ORDER BY id DESC LIMIT 200").fetchall()
+            # Aggregate stats over ALL closed trades; return latest 200 rows to UI table
+            all_trade_rows = con.execute("SELECT * FROM paper_trades ORDER BY id DESC").fetchall()
             event_rows = con.execute("SELECT * FROM paper_events ORDER BY id DESC LIMIT 30").fetchall()
 
         pos_by_acc: Dict[str, List[Dict[str, Any]]] = {aid: [] for aid in _ACCOUNT_ORDER}
@@ -861,14 +893,15 @@ class PaperTradingEngine:
             pos_by_acc.setdefault(d["account_id"], []).append(d)
 
         trades_by_acc: Dict[str, List[Dict[str, Any]]] = {aid: [] for aid in _ACCOUNT_ORDER}
-        trades_out: List[Dict[str, Any]] = []
-        for r in trade_rows:
+        all_trades_dicts: List[Dict[str, Any]] = []
+        for r in all_trade_rows:
             d = dict(r)
-            trades_out.append(d)
+            all_trades_dicts.append(d)
             trades_by_acc.setdefault(d["account_id"], []).append(d)
+        trades_out = all_trades_dicts[:200]
 
         accounts_out: List[Dict[str, Any]] = []
-        tot_start = tot_cash = tot_inv = tot_unreal = tot_real = tot_today = 0.0
+        tot_start = tot_cash = tot_inv = tot_unreal_net = tot_unreal_gross = tot_real = tot_today = 0.0
         acc_map = {r["account_id"]: dict(r) for r in acc_rows}
         for aid in _ACCOUNT_ORDER:
             a = acc_map.get(aid)
@@ -877,6 +910,7 @@ class PaperTradingEngine:
             ap = pos_by_acc.get(aid, [])
             at = trades_by_acc.get(aid, [])
             invested = round(sum(float(p["capital_used"] or 0.0) for p in ap), 2)
+            unreal_gross = round(sum(float(p["unrealized_gross"] or 0.0) for p in ap), 2)
             unreal = round(sum(float(p["unrealized_net"] or 0.0) for p in ap), 2)
             realized = round(sum(float(t["net_pnl"] or 0.0) for t in at), 2)
             today_real = round(sum(float(t["net_pnl"] or 0.0) for t in at if t["trade_date"] == today_iso), 2)
@@ -886,7 +920,7 @@ class PaperTradingEngine:
             gross_wins = sum(float(t["net_pnl"]) for t in at if float(t["net_pnl"]) > 0)
             gross_loss = abs(sum(float(t["net_pnl"]) for t in at if float(t["net_pnl"]) < 0))
             profit_factor = round(gross_wins / gross_loss, 2) if gross_loss > 0 else (9.99 if gross_wins > 0 else 0.0)
-            # Max drawdown on realized equity curve
+            # Max drawdown on realized equity curve (all trades)
             peak = float(a["starting_capital"])
             eq = peak
             max_dd = 0.0
@@ -898,11 +932,13 @@ class PaperTradingEngine:
                 if dd < max_dd:
                     max_dd = dd
             total_charges = round(sum(float(t["total_charges"] or 0.0) for t in at), 2)
-            equity = round(float(a["cash_balance"]) + invested + unreal, 2)
+            # entry_charges was already deducted from cash_balance on entry; add unrealized_gross to avoid double deduction
+            equity = round(float(a["cash_balance"]) + invested + unreal_gross, 2)
             a["enabled"] = bool(a["enabled"])
             a["include_charges"] = bool(a["include_charges"])
             a["invested"] = invested
             a["unrealized_pnl"] = unreal
+            a["unrealized_gross"] = unreal_gross
             a["realized_pnl"] = realized
             a["total_pnl"] = round(realized + unreal, 2)
             a["today_pnl"] = round(today_real + unreal, 2)
@@ -921,13 +957,15 @@ class PaperTradingEngine:
             tot_start += float(a["starting_capital"])
             tot_cash += float(a["cash_balance"])
             tot_inv += invested
-            tot_unreal += unreal
+            tot_unreal_net += unreal
+            tot_unreal_gross += unreal_gross
             tot_real += realized
             tot_today += a["today_pnl"]
 
         return {
             "ok": True,
             "zero_broker_orders": True,
+            "db_mode": self.db_mode,
             "today": today_iso,
             "server_time_ist": _fmt_ts(_now_ist()),
             "meta": feed_meta or {},
@@ -935,13 +973,15 @@ class PaperTradingEngine:
                 "total_starting": round(tot_start, 2),
                 "total_cash": round(tot_cash, 2),
                 "total_invested": round(tot_inv, 2),
-                "total_unrealized": round(tot_unreal, 2),
+                "total_unrealized": round(tot_unreal_net, 2),
+                "total_unrealized_gross": round(tot_unreal_gross, 2),
                 "total_realized": round(tot_real, 2),
-                "total_pnl": round(tot_real + tot_unreal, 2),
+                "total_pnl": round(tot_real + tot_unreal_net, 2),
                 "total_today_pnl": round(tot_today, 2),
-                "total_equity": round(tot_cash + tot_inv + tot_unreal, 2),
+                "total_equity": round(tot_cash + tot_inv + tot_unreal_gross, 2),
                 "open_positions": len(positions_out),
-                "closed_trades": len(trades_out),
+                "closed_trades": len(all_trades_dicts),
+                "trades_showing": len(trades_out),
             },
             "accounts": accounts_out,
             "positions": positions_out,
@@ -950,4 +990,10 @@ class PaperTradingEngine:
         }
 
 
-paper_engine = PaperTradingEngine()
+paper_engine_live = PaperTradingEngine(LIVE_PAPER_DB_PATH, db_mode="live")
+paper_engine_sim = PaperTradingEngine(SIM_PAPER_DB_PATH, db_mode="simulation")
+paper_engine = paper_engine_live
+
+
+def get_paper_engine(mode: str) -> PaperTradingEngine:
+    return paper_engine_live if str(mode).lower() == "live" else paper_engine_sim

@@ -1,0 +1,193 @@
+"""Automated unit tests verifying all Paper Trading & Strategy regression fixes."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from app.indicators import evaluate_915_strategy
+from app.paper_engine import PaperTradingEngine
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+class PaperEngineRegressionTests(unittest.TestCase):
+    def test_bug1_first_date_iso_present_and_live_entry_cutoff(self) -> None:
+        # Build prev day candles (2026-12-24) + today 09:15 candle (2026-12-28)
+        base_prev = datetime(2026, 12, 24, 9, 15, tzinfo=IST)
+        prev_day = [
+            {
+                "time": int((base_prev + timedelta(minutes=i * 5)).timestamp()),
+                "open": 100.0 + i * 0.2,
+                "high": 101.0 + i * 0.2,
+                "low": 99.5 + i * 0.2,
+                "close": 100.5 + i * 0.2,
+                "volume": 1000,
+            }
+            for i in range(12)
+        ]
+        today_bar = {
+            "time": int(datetime(2026, 12, 28, 9, 15, tzinfo=IST).timestamp()),
+            "open": 101.8,
+            "high": 104.0,
+            "low": 101.5,
+            "close": 103.5,
+            "volume": 5000,
+        }
+        strat = evaluate_915_strategy(prev_day + [today_bar], side="gainer")
+        self.assertEqual(strat["first_date_iso"], "2026-12-28")
+        self.assertIn("28 Dec", strat["first_date"])
+
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            feed = {
+                "mode": "live",
+                "market_open": True,
+                "nifty_ltp": 25700.0,
+                "nifty_options": {},
+                "nifty_signal": None,
+                "stock_ltps": {"TCS": 4000.0},
+                "stock_options": {},
+                "stock_matches": [{"symbol": "TCS", "side": "gainer", "stars": 2, "ltp": 4000.0}],
+            }
+            # Afternoon (13:00 IST) after 10:30 cutoff -> must NOT open 9:15 trade
+            pe.step(feed, now_override=datetime(2026, 12, 28, 13, 0, tzinfo=IST))
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+
+            # Morning (09:20 IST) within cutoff -> MUST open trade in BOTH stock_star and stock_dstar
+            pe.step(feed, now_override=datetime(2026, 12, 28, 9, 20, tzinfo=IST))
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 2)
+
+    def test_bug2_closed_nifty_signal_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            now_dt = datetime(2026, 12, 28, 11, 0, tzinfo=IST)
+            feed = {
+                "mode": "live",
+                "market_open": True,
+                "nifty_ltp": 25750.0,
+                "nifty_options": {
+                    "CE": {"contract_name": "NIFTY 25750 CE", "strike": 25750.0, "option_type": "CE", "ltp": 140.0, "lot_size": 65}
+                },
+                "nifty_signal": {
+                    "side": "LONG",
+                    "status": "TARGET",
+                    "time": int(datetime(2026, 12, 28, 9, 30, tzinfo=IST).timestamp()),
+                    "entry": 25700.0,
+                    "sl": 25670.0,
+                    "target": 25760.0,
+                },
+                "stock_ltps": {},
+                "stock_options": {},
+                "stock_matches": [],
+            }
+            pe.step(feed, now_override=now_dt)
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+
+    def test_bug3_no_new_entry_after_square_off_time(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            now_dt = datetime(2026, 12, 28, 15, 16, tzinfo=IST)
+            feed = {
+                "mode": "live",
+                "market_open": True,
+                "nifty_ltp": 25700.0,
+                "nifty_options": {
+                    "CE": {"contract_name": "NIFTY 25700 CE", "strike": 25700.0, "option_type": "CE", "ltp": 150.0, "lot_size": 65}
+                },
+                "nifty_signal": {
+                    "side": "LONG",
+                    "status": "OPEN",
+                    "time": int(datetime(2026, 12, 28, 14, 55, tzinfo=IST).timestamp()),
+                    "entry": 25700.0,
+                    "sl": 25670.0,
+                    "target": 25760.0,
+                },
+                "stock_ltps": {"TCS": 4000.0},
+                "stock_options": {},
+                "stock_matches": [{"symbol": "TCS", "side": "gainer", "stars": 2, "ltp": 4000.0}],
+            }
+            pe.step(feed, now_override=now_dt)
+            st = pe.get_state()
+            self.assertEqual(st["summary"]["open_positions"], 0)
+            self.assertEqual(st["summary"]["closed_trades"], 0)
+
+    def test_bug4_live_and_sim_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            live_pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            sim_pe = PaperTradingEngine(Path(td) / "sim.db", db_mode="simulation")
+            sim_feed = {
+                "mode": "simulation",
+                "market_open": True,
+                "nifty_ltp": 25700.0,
+                "nifty_options": {},
+                "nifty_signal": None,
+                "stock_ltps": {"TCS": 4000.0},
+                "stock_options": {},
+                "stock_matches": [{"symbol": "TCS", "side": "gainer", "stars": 1, "ltp": 4000.0}],
+            }
+            # Live engine MUST ignore simulation feed
+            live_pe.step(sim_feed, now_override=datetime(2026, 12, 28, 9, 25, tzinfo=IST))
+            self.assertEqual(live_pe.get_state()["summary"]["open_positions"], 0)
+            # Sim engine accepts simulation feed
+            sim_pe.step(sim_feed, now_override=datetime(2026, 12, 28, 9, 25, tzinfo=IST))
+            self.assertEqual(sim_pe.get_state()["summary"]["open_positions"], 1)
+
+    def test_bug5_equity_does_not_double_count_entry_charges(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            # Zero slippage so math is exact
+            pe.update_account_settings("stock_star", {"slippage_pct": 0.0, "include_charges": True})
+            feed = {
+                "mode": "live",
+                "market_open": True,
+                "nifty_ltp": 25700.0,
+                "nifty_options": {},
+                "nifty_signal": None,
+                "stock_ltps": {"TCS": 1000.0},
+                "stock_options": {},
+                "stock_matches": [{"symbol": "TCS", "side": "gainer", "stars": 1, "ltp": 1000.0}],
+            }
+            pe.step(feed, now_override=datetime(2026, 12, 28, 9, 25, tzinfo=IST))
+            st = pe.get_state()
+            acc = [a for a in st["accounts"] if a["account_id"] == "stock_star"][0]
+            pos = st["positions"][0]
+            expected_equity = round(100000.0 - pos["entry_charges"], 2)
+            self.assertEqual(acc["equity"], expected_equity)
+
+    def test_bug6_stats_computed_over_all_trades_beyond_200(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            # Insert 250 trades directly (150 wins of +100, 100 losses of -50 -> total net = +10000, WR = 60.0%)
+            with pe._conn() as con:
+                for i in range(250):
+                    pnl = 100.0 if i < 150 else -50.0
+                    con.execute(
+                        """
+                        INSERT INTO paper_trades (
+                            account_id, trade_date, symbol, instrument, instrument_type, direction,
+                            option_type, strike, lot_size, lots, qty, entry_time, exit_time,
+                            signal_price, entry_price, exit_price, sl_price, target_price,
+                            entry_charges, exit_charges, total_charges, gross_pnl, net_pnl,
+                            return_pct, exit_reason, signal_reason, mode
+                        ) VALUES ('stock_star','2026-12-28','TCS','TCS EQ','SPOT','BUY','',0,1,0,10,
+                                  '2026-12-28 09:20:00','2026-12-28 10:00:00',1000,1000,1010,995,1010,
+                                  10,10,20,?, ?, 1.0,'Target','test','live')
+                        """,
+                        (pnl + 20.0, pnl),
+                    )
+                con.commit()
+            st = pe.get_state()
+            acc = [a for a in st["accounts"] if a["account_id"] == "stock_star"][0]
+            self.assertEqual(len(st["trades"]), 200)
+            self.assertEqual(st["summary"]["closed_trades"], 250)
+            self.assertEqual(acc["closed_count"], 250)
+            self.assertEqual(acc["realized_pnl"], 10000.0)
+            self.assertEqual(acc["win_rate"], 60.0)
+            self.assertEqual(acc["total_charges"], 5000.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

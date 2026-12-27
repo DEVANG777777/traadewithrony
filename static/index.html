@@ -454,7 +454,7 @@
         <div class="paper-top-left">
           <div class="paper-top-title">
             <span>Paper Trading Auto-Bot</span>
-            <span class="paper-safe-pill" title="Zero real broker orders — SQLite virtual wallet only">100% Virtual &bull; 0 Real Orders</span>
+            <span class="paper-safe-pill" id="paper-db-badge" title="Zero real broker orders — Live and Simulation DBs are separated">100% Virtual &bull; 0 Real Orders</span>
             <span class="paper-status-pill closed" id="paper-market-status">Loading...</span>
           </div>
           <div class="paper-kpi-strip">
@@ -537,7 +537,7 @@
       <div class="card paper-panel-card">
         <div class="paper-panel-hdr">
           <span class="paper-panel-title">Auto-Bot Activity Log</span>
-          <span class="paper-sub-line">Saved permanently in <code>data/paper_trading.db</code></span>
+          <span class="paper-sub-line">Saved permanently in <code id="paper-db-path-lbl">data/paper_trading_live.db</code></span>
         </div>
         <div class="paper-events-list" id="paper-events-list"></div>
       </div>
@@ -596,6 +596,10 @@
           <div class="form-row">
             <label for="ps-daily-loss">Daily Loss Kill-Switch (₹)</label>
             <input type="number" id="ps-daily-loss" min="0" step="500" />
+          </div>
+          <div class="form-row">
+            <label for="ps-entry-cutoff">Entry Cutoff (IST)</label>
+            <input type="time" id="ps-entry-cutoff" />
           </div>
           <div class="form-row">
             <label for="ps-sq-time">Auto Square-Off (IST)</label>
@@ -665,7 +669,7 @@
   <script src="/static/vendor/bootstrap.bundle.min.js"></script>
   <script src="/static/drawings.js?v=3"></script>
   <script src="/static/nifty_signals.js?v=3"></script>
-  <script src="/static/paper.js?v=1"></script>
+  <script src="/static/paper.js?v=2"></script>
   <script src="/static/app.js?v=42"></script>
 </body>
 </html>

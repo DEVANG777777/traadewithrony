@@ -69,9 +69,28 @@
     setTxt("paper-sum-open", String(s.open_positions || 0));
 
     const badge = document.getElementById("paper-market-status");
+    const dbBadge = document.getElementById("paper-db-badge");
+    const dbLbl = document.getElementById("paper-db-path-lbl");
+    const isSim = data.db_mode === "simulation" || m.mode === "simulation";
+    if (dbLbl) {
+      dbLbl.textContent = isSim ? "data/paper_trading_sim.db" : "data/paper_trading_live.db";
+    }
+    if (dbBadge) {
+      if (isSim) {
+        dbBadge.textContent = "SIMULATION DEMO DATA • 0 Real Orders";
+        dbBadge.style.background = "#fef3c7";
+        dbBadge.style.color = "#92400e";
+        dbBadge.style.borderColor = "#f59e0b";
+      } else {
+        dbBadge.textContent = "LIVE PAPER DB • 0 Real Orders";
+        dbBadge.style.background = "#dcfce7";
+        dbBadge.style.color = "#166534";
+        dbBadge.style.borderColor = "#86efac";
+      }
+    }
     if (badge) {
       if (m.mode === "simulation") {
-        badge.textContent = "SIM AUTO-BOT ACTIVE (24x7 Demo)";
+        badge.textContent = "SIM AUTO-BOT ACTIVE (Demo Feed)";
         badge.className = "paper-status-pill sim";
       } else if (m.market_open) {
         badge.textContent = `LIVE MARKET • ★${m.stock_match_count || 0} • ★★${m.dstar_match_count || 0}`;
@@ -203,7 +222,12 @@
     if (!tbody) return;
     const accMap = accountShortMap(data);
     const rows = (data.positions || []).filter((p) => _filterAcc === "all" || p.account_id === _filterAcc);
-    if (cntEl) cntEl.textContent = String(rows.length);
+    if (cntEl) {
+      const total = data.summary ? Number(data.summary.closed_trades || 0) : rows.length;
+      cntEl.textContent = (_filterAcc === "all" && total > rows.length)
+        ? `${rows.length}/${total}`
+        : String(rows.length);
+    }
     tbody.innerHTML = "";
     if (rows.length === 0) {
       const tr = el("tr");
@@ -262,7 +286,12 @@
     if (!tbody) return;
     const accMap = accountShortMap(data);
     const rows = (data.trades || []).filter((t) => _filterAcc === "all" || t.account_id === _filterAcc);
-    if (cntEl) cntEl.textContent = String(rows.length);
+    if (cntEl) {
+      const total = data.summary ? Number(data.summary.closed_trades || 0) : rows.length;
+      cntEl.textContent = (_filterAcc === "all" && total > rows.length)
+        ? `${rows.length}/${total}`
+        : String(rows.length);
+    }
 
     document.querySelectorAll(".paper-filter-pill").forEach((b) => {
       b.classList.toggle("active", b.dataset.acc === _filterAcc);
@@ -361,6 +390,8 @@
     document.getElementById("ps-opt-tgt").value = acc.target_pct;
     document.getElementById("ps-max-open").value = acc.max_open_trades;
     document.getElementById("ps-daily-loss").value = acc.daily_loss_limit;
+    const cutEl = document.getElementById("ps-entry-cutoff");
+    if (cutEl) cutEl.value = acc.entry_cutoff_time || (acc.account_id === "nifty_signal" ? "15:00" : "10:30");
     document.getElementById("ps-sq-time").value = acc.auto_square_off_time || "15:15";
     document.getElementById("ps-charges").checked = Boolean(acc.include_charges);
     document.getElementById("ps-slippage").value = acc.slippage_pct;
@@ -428,6 +459,7 @@
           target_pct: Number(document.getElementById("ps-opt-tgt").value),
           max_open_trades: Number(document.getElementById("ps-max-open").value),
           daily_loss_limit: Number(document.getElementById("ps-daily-loss").value),
+          entry_cutoff_time: document.getElementById("ps-entry-cutoff")?.value || undefined,
           auto_square_off_time: document.getElementById("ps-sq-time").value,
           include_charges: document.getElementById("ps-charges").checked,
           slippage_pct: Number(document.getElementById("ps-slippage").value),
