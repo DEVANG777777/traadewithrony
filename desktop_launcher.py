@@ -8,6 +8,7 @@ Behavior:
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import os
@@ -44,9 +45,26 @@ def _msgbox(title: str, text: str, flags: int = 0x40) -> None:
         pass
 
 
+def _auth_headers() -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    env_path = BASE_DIR / ".env"
+    user = pwd = ""
+    if env_path.exists():
+        for raw in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if line.startswith("APP_AUTH_USER="):
+                user = line.split("=", 1)[1].strip().strip('"').strip("'")
+            elif line.startswith("APP_AUTH_PASS="):
+                pwd = line.split("=", 1)[1].strip().strip('"').strip("'")
+    if user and pwd:
+        tok = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {tok}"
+    return headers
+
+
 def _is_our_server_running(timeout: float = 1.5) -> bool:
     try:
-        req = urllib.request.Request(CHECK_URL, headers={"Accept": "application/json"})
+        req = urllib.request.Request(CHECK_URL, headers=_auth_headers())
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return False

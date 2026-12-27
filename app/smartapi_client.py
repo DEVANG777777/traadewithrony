@@ -189,6 +189,7 @@ class SmartAPILiveClient:
         self._live_nifty_otm3_oi: Dict[int, Tuple[float, float]] = {}
         self._nifty_oi_thread: Optional[threading.Thread] = None
         self._nifty_sig_cache: Dict[str, Tuple[Tuple, Dict]] = {}
+        self._bot_nifty_sig: Optional[Dict] = None
         self._load_nifty_oi_cache()
 
         # Live tick state
@@ -892,12 +893,24 @@ class SmartAPILiveClient:
             if not isinstance(entries, dict):
                 return
             keep_date = today_iso if win == "post_920" else None
+            def _strat_iso(v: object) -> str:
+                if not isinstance(v, dict):
+                    return ""
+                iso = str(v.get("first_date_iso") or "").strip()
+                if iso:
+                    return iso
+                ft = v.get("first_time")
+                if ft:
+                    try:
+                        return datetime.fromtimestamp(int(ft), tz=IST).date().isoformat()
+                    except Exception:
+                        pass
+                fd = str(v.get("first_date") or "").strip()
+                if len(fd) == 10 and fd[4] == "-":
+                    return fd
+                return ""
             if keep_date is None:
-                dates = [
-                    str(v.get("first_date"))
-                    for v in entries.values()
-                    if isinstance(v, dict) and v.get("first_date")
-                ]
+                dates = [d for d in (_strat_iso(v) for v in entries.values()) if d]
                 if not dates:
                     return
                 max_date = max(dates)
@@ -912,13 +925,15 @@ class SmartAPILiveClient:
             loaded = 0
             with self._lock:
                 for k, strat in entries.items():
-                    if not isinstance(strat, dict) or strat.get("first_date") != keep_date:
+                    if not isinstance(strat, dict) or _strat_iso(strat) != keep_date:
                         continue
                     parts = str(k).split("|")
                     if len(parts) != 3:
                         continue
                     sym, tf, side = parts
                     if tf == "5m" and side in ("gainer", "loser"):
+                        if not strat.get("first_date_iso"):
+                            strat["first_date_iso"] = keep_date
                         self._strategy_cache[(sym, tf, side)] = (now_ts, strat)
                         loaded += 1
             if loaded:
@@ -1783,7 +1798,7 @@ class SmartAPILiveClient:
                 self._stop_event.wait(0.9)
 
     def _refresh_nifty_signal_bg(self) -> None:
-        """Keep 1m Nifty signal cache fresh even when browser T1/T3 windows are closed."""
+        """Keep Strategy A 1m Nifty bot signal fresh using futures volume, isolated from UI Price View cache."""
         try:
             now_ist = datetime.now(IST)
             if not _is_nse_market_open(now_ist):
@@ -1791,16 +1806,24 @@ class SmartAPILiveClient:
             n_tok = INDEX_TOKENS["NIFTY 50"]["token"]
             with self._lock:
                 nifty_ltp = float(self.quotes.get(n_tok, {}).get("ltp") or 0.0)
-                if nifty_ltp <= 0:
-                    return
-                raw_entry = self.candles_cache.get(f"NSE:{n_tok}:1m")
-                if not raw_entry or not raw_entry[1]:
-                    return
-                nifty_candles = [dict(c) for c in raw_entry[1]]
+                fut_tok = self.nifty_fut_token
+            if nifty_ltp <= 0:
+                return
+            # Fetch/read candles + Nifty Futures volume outside lock so UI cache & volume stay accurate
+            candles = [dict(c) for c in self._get_candles("NSE", n_tok, "1m", nifty_ltp, blocking=False)]
+            if not candles:
+                return
+            if fut_tok:
+                fut_candles = self._get_candles("NFO", fut_tok, "1m", nifty_ltp, blocking=False)
+                fut_vol = {c["time"]: int(c.get("volume") or 0) for c in fut_candles}
+                for c in candles:
+                    if not c.get("volume"):
+                        c["volume"] = fut_vol.get(c["time"], 0)
+            with self._lock:
                 live_oc = self._build_4col_option_chain("NIFTY", nifty_ltp)
-            oi_by_time, oi_status = self._build_nifty_oi_by_time(nifty_candles, "1m", live_oc)
+            oi_by_time, oi_status = self._build_nifty_oi_by_time(candles, "1m", live_oc)
             sigs = evaluate_nifty_ema9_oi_signals(
-                nifty_candles,
+                candles,
                 oi_by_time,
                 timeframe="1m",
                 is_market_open=True,
@@ -1808,21 +1831,8 @@ class SmartAPILiveClient:
                 view_dir="auto",
                 view_target=None,
             )
-            last_nc = nifty_candles[-1] if nifty_candles else {}
-            sig_cache_key = (
-                len(nifty_candles),
-                last_nc.get("time"),
-                last_nc.get("close"),
-                last_nc.get("volume"),
-                oi_status.get("loaded"),
-                oi_status.get("total"),
-                live_oc.get("call_otm3_oi_sum"),
-                live_oc.get("put_otm3_oi_sum"),
-                "auto",
-                0.0,
-            )
             with self._lock:
-                self._nifty_sig_cache["1m"] = (sig_cache_key, sigs)
+                self._bot_nifty_sig = dict(sigs["active_trade"]) if sigs.get("active_trade") else None
         except Exception as exc:
             logger.warning("Background Nifty signal refresh failed: %s", _redact_secrets(str(exc)))
 
@@ -2591,13 +2601,13 @@ class SmartAPILiveClient:
                                     "lot_size": n_ls,
                                 }
 
-            # Nifty signal from cache: ONLY active_trade (never stale closed latest_signal)
-            sig_entry = self._nifty_sig_cache.get("1m") or (next(iter(self._nifty_sig_cache.values()), None))
-            if sig_entry and isinstance(sig_entry[1], dict):
-                ns = sig_entry[1]
-                cand = ns.get("active_trade")
-                if cand and isinstance(cand, dict):
-                    nifty_signal = dict(cand)
+            # Nifty signal strictly from isolated bot signal slot (never clobbered by UI Price View filter)
+            if isinstance(self._bot_nifty_sig, dict):
+                nifty_signal = dict(self._bot_nifty_sig)
+            else:
+                sig_entry = self._nifty_sig_cache.get("1m")
+                if sig_entry and isinstance(sig_entry[1], dict) and sig_entry[1].get("active_trade"):
+                    nifty_signal = dict(sig_entry[1]["active_trade"])
 
             # Strategy ★ / ★★ matches from RAM cache for today (strict ISO date comparison)
             for (sym, _tf, side_k), (_ts, strat) in self._strategy_cache.items():

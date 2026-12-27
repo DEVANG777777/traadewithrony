@@ -222,12 +222,7 @@
     if (!tbody) return;
     const accMap = accountShortMap(data);
     const rows = (data.positions || []).filter((p) => _filterAcc === "all" || p.account_id === _filterAcc);
-    if (cntEl) {
-      const total = data.summary ? Number(data.summary.closed_trades || 0) : rows.length;
-      cntEl.textContent = (_filterAcc === "all" && total > rows.length)
-        ? `${rows.length}/${total}`
-        : String(rows.length);
-    }
+    if (cntEl) cntEl.textContent = String(rows.length);
     tbody.innerHTML = "";
     if (rows.length === 0) {
       const tr = el("tr");

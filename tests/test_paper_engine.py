@@ -71,10 +71,11 @@ class PaperEngineRegressionTests(unittest.TestCase):
                 "nifty_options": {
                     "CE": {"contract_name": "NIFTY 25750 CE", "strike": 25750.0, "option_type": "CE", "ltp": 140.0, "lot_size": 65}
                 },
+                # Real nifty_signals.py schema uses entry_time + outcome
                 "nifty_signal": {
                     "side": "LONG",
-                    "status": "TARGET",
-                    "time": int(datetime(2026, 12, 28, 9, 30, tzinfo=IST).timestamp()),
+                    "outcome": "TARGET",
+                    "entry_time": int(datetime(2026, 12, 28, 10, 59, tzinfo=IST).timestamp()),
                     "entry": 25700.0,
                     "sl": 25670.0,
                     "target": 25760.0,
@@ -85,6 +86,84 @@ class PaperEngineRegressionTests(unittest.TestCase):
             }
             pe.step(feed, now_override=now_dt)
             self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+
+    def test_nifty_multiple_fresh_signals_same_day_and_stale_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            opts = {
+                "CE": {"contract_name": "NIFTY 25700 CE", "strike": 25700.0, "option_type": "CE", "ltp": 150.0, "lot_size": 65}
+            }
+            # 1) Stale ACTIVE signal from 10:00 at 14:00 -> MUST skip (>180s old)
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": opts,
+                    "nifty_signal": {
+                        "side": "LONG",
+                        "outcome": "ACTIVE",
+                        "entry_time": int(datetime(2026, 12, 28, 10, 0, tzinfo=IST).timestamp()),
+                        "entry": 25700.0,
+                        "sl": 25670.0,
+                        "target": 25760.0,
+                    },
+                    "stock_ltps": {},
+                    "stock_options": {},
+                    "stock_matches": [],
+                },
+                now_override=datetime(2026, 12, 28, 14, 0, tzinfo=IST),
+            )
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+
+            # 2) First fresh ACTIVE LONG signal at 10:01 (entry_time 10:00) -> MUST enter
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": opts,
+                    "nifty_signal": {
+                        "side": "LONG",
+                        "outcome": "ACTIVE",
+                        "entry_time": int(datetime(2026, 12, 28, 10, 0, tzinfo=IST).timestamp()),
+                        "entry": 25700.0,
+                        "sl": 25670.0,
+                        "target": 25760.0,
+                    },
+                    "stock_ltps": {},
+                    "stock_options": {},
+                    "stock_matches": [],
+                },
+                now_override=datetime(2026, 12, 28, 10, 1, tzinfo=IST),
+            )
+            st1 = pe.get_state()
+            self.assertEqual(st1["summary"]["open_positions"], 1)
+            pe.exit_position(st1["positions"][0]["id"])
+
+            # 3) Second distinct fresh ACTIVE LONG signal at 10:16 (entry_time 10:15) -> MUST also enter!
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": opts,
+                    "nifty_signal": {
+                        "side": "LONG",
+                        "outcome": "ACTIVE",
+                        "entry_time": int(datetime(2026, 12, 28, 10, 15, tzinfo=IST).timestamp()),
+                        "entry": 25700.0,
+                        "sl": 25670.0,
+                        "target": 25760.0,
+                    },
+                    "stock_ltps": {},
+                    "stock_options": {},
+                    "stock_matches": [],
+                },
+                now_override=datetime(2026, 12, 28, 10, 16, tzinfo=IST),
+            )
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 1)
+            self.assertEqual(pe.get_state()["summary"]["closed_trades"], 1)
 
     def test_bug3_no_new_entry_after_square_off_time(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -99,8 +178,8 @@ class PaperEngineRegressionTests(unittest.TestCase):
                 },
                 "nifty_signal": {
                     "side": "LONG",
-                    "status": "OPEN",
-                    "time": int(datetime(2026, 12, 28, 14, 55, tzinfo=IST).timestamp()),
+                    "outcome": "ACTIVE",
+                    "entry_time": int(datetime(2026, 12, 28, 15, 14, tzinfo=IST).timestamp()),
                     "entry": 25700.0,
                     "sl": 25670.0,
                     "target": 25760.0,
@@ -113,6 +192,12 @@ class PaperEngineRegressionTests(unittest.TestCase):
             st = pe.get_state()
             self.assertEqual(st["summary"]["open_positions"], 0)
             self.assertEqual(st["summary"]["closed_trades"], 0)
+
+    def test_config_exposes_app_host(self) -> None:
+        from app.config import get_settings
+        cfg = get_settings()
+        self.assertIn("APP_HOST", cfg)
+        self.assertTrue(bool(cfg["APP_HOST"]))
 
     def test_bug4_live_and_sim_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:

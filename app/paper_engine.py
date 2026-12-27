@@ -620,12 +620,14 @@ class PaperTradingEngine:
                     n_cut = _parse_hhmm(acc_n["entry_cutoff_time"], (15, 0))
                     n_time_ok = True if mode == "simulation" else (now_hm < n_sq and now_hm <= n_cut)
                     sig_side = str(nifty_sig.get("side", "")).upper()
-                    sig_status = str(nifty_sig.get("status") or "OPEN").upper()
-                    sig_ts = int(nifty_sig.get("time") or 0)
+                    sig_status = str(nifty_sig.get("outcome") or nifty_sig.get("status") or "OPEN").upper()
+                    sig_ts = int(nifty_sig.get("entry_time") or nifty_sig.get("time") or 0)
                     sig_dt_iso = datetime.fromtimestamp(sig_ts, tz=IST).date().isoformat() if sig_ts > 0 else trade_date
-                    # Never enter closed/stale signals
+                    sig_fresh_ok = True if mode == "simulation" else (sig_ts > 0 and (now_dt.timestamp() - sig_ts) <= 180.0)
+                    # Never enter closed or stale (>180s) signals
                     if (
                         n_time_ok
+                        and sig_fresh_ok
                         and sig_side in ("LONG", "SHORT")
                         and sig_status in ("OPEN", "ACTIVE")
                         and (mode == "simulation" or sig_dt_iso == trade_date)

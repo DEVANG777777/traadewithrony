@@ -176,6 +176,7 @@ def get_settings() -> Dict[str, str]:
         load_dotenv(ENV_PATH, override=True)
     return {
         "APP_MODE": os.getenv("APP_MODE", "auto"),
+        "APP_HOST": os.getenv("APP_HOST", "127.0.0.1").strip(),
         "ANGEL_API_KEY": os.getenv("ANGEL_API_KEY", "").strip(),
         "ANGEL_CLIENT_CODE": os.getenv("ANGEL_CLIENT_CODE", "").strip(),
         "ANGEL_PIN": os.getenv("ANGEL_PIN", "").strip(),
