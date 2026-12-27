@@ -1773,12 +1773,13 @@ class SmartAPILiveClient:
                                 next_tok = str(row["token"])
                                 break
 
+            if market_open:
+                self._refresh_nifty_signal_bg()
+
             if not next_pair or not next_tok:
                 if dirty_count > 0 and last_exp:
                     self._save_nifty_oi_cache(last_exp)
                     dirty_count = 0
-                if market_open:
-                    self._refresh_nifty_signal_bg()
                 self._stop_event.wait(1.5)
                 continue
 
@@ -1792,8 +1793,6 @@ class SmartAPILiveClient:
                 if dirty_count >= 6:
                     self._save_nifty_oi_cache(exp)
                     dirty_count = 0
-                if market_open:
-                    self._refresh_nifty_signal_bg()
             else:
                 self._stop_event.wait(0.9)
 
@@ -2621,15 +2620,17 @@ class SmartAPILiveClient:
                         f_iso = ""
                 if f_iso != today_iso:
                     continue
-                stars = int(strat.get("stars") or (2 if strat.get("oi_confirmed") else 1))
                 ltp_s = stock_ltps.get(sym, 0.0)
                 if ltp_s <= 0:
                     continue
+                side_eval = str(strat.get("side") or side_k or "gainer")
+                oi_ok = self._eval_stock_otm3_oi(sym, ltp_s, side_eval)[0]
+                stars = 2 if oi_ok else 1
                 prev = stock_matches_map.get(sym)
                 if prev is None or stars > int(prev.get("stars") or 0):
                     stock_matches_map[sym] = {
                         "symbol": sym,
-                        "side": str(strat.get("side") or side_k or "gainer"),
+                        "side": side_eval,
                         "stars": stars,
                         "ltp": ltp_s,
                     }

@@ -199,6 +199,44 @@ class PaperEngineRegressionTests(unittest.TestCase):
         self.assertIn("APP_HOST", cfg)
         self.assertTrue(bool(cfg["APP_HOST"]))
 
+    def test_star_to_double_star_upgrade_no_double_buy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            now_dt = datetime(2026, 12, 28, 9, 25, tzinfo=IST)
+            # First tick: stock is ★ (1 star) -> only Strategy B (stock_star) buys
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": {},
+                    "nifty_signal": None,
+                    "stock_ltps": {"TCS": 4000.0},
+                    "stock_options": {},
+                    "stock_matches": [{"symbol": "TCS", "side": "gainer", "stars": 1, "ltp": 4000.0}],
+                },
+                now_override=now_dt,
+            )
+            st1 = pe.get_state()
+            self.assertEqual([p["account_id"] for p in st1["positions"]], ["stock_star"])
+
+            # Second tick: same stock upgrades to ★★ (2 stars) -> Strategy C buys ONCE, Strategy B must NOT double buy
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": {},
+                    "nifty_signal": None,
+                    "stock_ltps": {"TCS": 4000.0},
+                    "stock_options": {},
+                    "stock_matches": [{"symbol": "TCS", "side": "gainer", "stars": 2, "ltp": 4000.0}],
+                },
+                now_override=now_dt + timedelta(seconds=5),
+            )
+            st2 = pe.get_state()
+            self.assertEqual(sorted(p["account_id"] for p in st2["positions"]), ["stock_dstar", "stock_star"])
+
     def test_bug4_live_and_sim_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             live_pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")

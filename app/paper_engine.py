@@ -680,7 +680,7 @@ class PaperTradingEngine:
                         m_side = str(m.get("side") or "gainer").lower()
                         if not sym:
                             continue
-                        sig_key = f"{m_side}_{stars}s"
+                        sig_key = m_side
                         reason = (
                             "★★ 9:15 EMA+Vol + 3-OTM OI" if stars >= 2 else "★ 9:15 EMA+Vol"
                         ) + f" ({'Gainer' if m_side == 'gainer' else 'Loser'})"
