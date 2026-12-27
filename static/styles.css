@@ -2215,20 +2215,49 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 /* =========================================================
    TERMINAL 3: STRATEGY-BASED PAPER TRADING AUTO-BOT
    ========================================================= */
+/* Larger crisp header strictly when T3 Paper Trade is active */
+body.paper-terminal-active .top-header {
+  padding: 10px 16px;
+}
+
+body.paper-terminal-active .idx-name {
+  font-size: 13.5px;
+}
+
+body.paper-terminal-active .idx-ltp {
+  font-size: 18px;
+}
+
+body.paper-terminal-active .idx-chg {
+  font-size: 13.5px;
+}
+
+body.paper-terminal-active .term-tab {
+  font-size: 14px;
+  padding: 6px 14px;
+}
+
+body.paper-terminal-active .live-badge,
+body.paper-terminal-active .btn-settings {
+  font-size: 13.5px;
+  padding: 6px 13px;
+}
+
 .paper-workspace {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding-bottom: 16px;
+  gap: 10px;
+  padding-bottom: 20px;
 }
 
-.paper-top-bar {
+.card.paper-top-bar {
   display: flex;
+  flex-direction: row;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 12px 18px;
+  padding: 14px 18px;
   background: linear-gradient(135deg, #ffffff 0%, #f0f7ff 100%);
   border: 1px solid #bfdbfe;
 }
@@ -2236,7 +2265,7 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 .paper-top-left {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -2245,26 +2274,26 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  font-size: 16px;
+  gap: 10px;
+  font-size: 21px;
   font-weight: 800;
   color: #0f172a;
 }
 
 .paper-safe-pill {
-  font-size: 11px;
+  font-size: 13.5px;
   font-weight: 800;
   background: #dcfce7;
   color: #166534;
   border: 1px solid #86efac;
-  padding: 2px 8px;
+  padding: 4px 11px;
   border-radius: 999px;
 }
 
 .paper-status-pill {
-  font-size: 11px;
+  font-size: 13.5px;
   font-weight: 700;
-  padding: 2px 9px;
+  padding: 4px 12px;
   border-radius: 999px;
   border: 1px solid transparent;
 }
@@ -2290,26 +2319,26 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 .paper-kpi-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
+  gap: 10px 22px;
   align-items: center;
 }
 
 .paper-kpi {
   display: flex;
   flex-direction: column;
-  line-height: 1.15;
+  line-height: 1.2;
 }
 
 .paper-kpi-lbl {
-  font-size: 10.5px;
+  font-size: 12.5px;
   font-weight: 700;
-  color: #64748b;
+  color: #475569;
   text-transform: uppercase;
-  letter-spacing: 0.3px;
+  letter-spacing: 0.35px;
 }
 
 .paper-kpi-val {
-  font-size: 14.5px;
+  font-size: 19px;
   font-weight: 800;
   color: #0f172a;
 }
@@ -2317,14 +2346,14 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 .paper-top-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
 .paper-server-time {
-  font-size: 11.5px;
+  font-size: 14px;
   font-weight: 700;
-  color: #475569;
+  color: #334155;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2332,10 +2361,10 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
   border: 1px solid #93c5fd;
   background: #ffffff;
   color: #1d4ed8;
-  font-size: 12px;
-  font-weight: 700;
-  padding: 6px 12px;
-  border-radius: 7px;
+  font-size: 14.5px;
+  font-weight: 800;
+  padding: 8px 15px;
+  border-radius: 8px;
   cursor: pointer;
 }
 
@@ -2347,10 +2376,10 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
   border: 1px solid #dc2626;
   background: #dc2626;
   color: #ffffff;
-  font-size: 12px;
+  font-size: 14.5px;
   font-weight: 800;
-  padding: 6px 13px;
-  border-radius: 7px;
+  padding: 8px 16px;
+  border-radius: 8px;
   cursor: pointer;
 }
 
@@ -2359,11 +2388,11 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 }
 
 .paper-acc-card {
-  padding: 12px 14px;
+  padding: 15px 16px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  border: 1px solid #cbd5e1;
+  gap: 10px;
+  border: 1.5px solid #cbd5e1;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
@@ -2384,25 +2413,25 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 }
 
 .paper-acc-title {
-  font-size: 14px;
+  font-size: 18px;
   font-weight: 800;
   color: #0f172a;
 }
 
 .paper-acc-desc {
-  font-size: 11px;
-  color: #64748b;
-  line-height: 1.3;
-  margin-top: 2px;
+  font-size: 13.5px;
+  color: #475569;
+  line-height: 1.35;
+  margin-top: 3px;
 }
 
 .paper-auto-btn {
   border: 1px solid #cbd5e1;
   background: #f1f5f9;
   color: #475569;
-  font-size: 11px;
+  font-size: 13.5px;
   font-weight: 800;
-  padding: 3px 10px;
+  padding: 5px 13px;
   border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
@@ -2418,16 +2447,16 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 .paper-acc-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
 }
 
 .paper-tag {
-  font-size: 10.5px;
+  font-size: 13px;
   font-weight: 700;
   background: #f1f5f9;
-  color: #334155;
-  padding: 2px 7px;
-  border-radius: 5px;
+  color: #1e293b;
+  padding: 4px 9px;
+  border-radius: 6px;
 }
 
 .paper-tag.mode {
@@ -2443,24 +2472,24 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 .paper-acc-kpis {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
-  gap: 6px;
+  gap: 8px;
 }
 
 .paper-mini-kpi {
   background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 6px;
-  padding: 5px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  padding: 7px 10px;
 }
 
 .mk-lbl {
-  font-size: 10px;
+  font-size: 12.5px;
   font-weight: 700;
-  color: #64748b;
+  color: #475569;
 }
 
 .mk-val {
-  font-size: 12.5px;
+  font-size: 16.5px;
   font-weight: 800;
   color: #0f172a;
   font-variant-numeric: tabular-nums;
@@ -2468,7 +2497,7 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 
 .paper-acc-actions {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   margin-top: auto;
   padding-top: 4px;
 }
@@ -2477,11 +2506,11 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
   flex: 1 1 0;
   border: 1px solid #cbd5e1;
   background: #ffffff;
-  color: #1e293b;
-  font-size: 11.5px;
+  color: #0f172a;
+  font-size: 14px;
   font-weight: 700;
-  padding: 4px 8px;
-  border-radius: 6px;
+  padding: 7px 10px;
+  border-radius: 7px;
   cursor: pointer;
 }
 
@@ -2505,7 +2534,7 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 }
 
 .paper-panel-card {
-  padding: 10px 12px;
+  padding: 13px 16px;
 }
 
 .paper-panel-hdr {
@@ -2513,46 +2542,46 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 10px;
+  margin-bottom: 10px;
 }
 
 .paper-panel-title {
-  font-size: 14px;
+  font-size: 18px;
   font-weight: 800;
   color: #0f172a;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .paper-cnt-badge {
   background: #1e3a8a;
   color: #ffffff;
-  font-size: 11px;
+  font-size: 13.5px;
   font-weight: 800;
-  padding: 1px 7px;
+  padding: 2px 10px;
   border-radius: 999px;
 }
 
 .paper-sub-line {
-  font-size: 11px;
-  color: #64748b;
+  font-size: 13.5px;
+  color: #475569;
 }
 
 .paper-filter-group {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
 }
 
 .paper-filter-pill {
   border: 1px solid #cbd5e1;
   background: #f8fafc;
-  color: #334155;
-  font-size: 11px;
+  color: #1e293b;
+  font-size: 13.5px;
   font-weight: 700;
-  padding: 3px 10px;
+  padding: 5px 13px;
   border-radius: 999px;
   cursor: pointer;
 }
@@ -2564,23 +2593,25 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 }
 
 .paper-table-wrap {
-  max-height: 280px;
+  max-height: 340px;
   overflow-y: auto;
 }
 
 .paper-table th {
   position: sticky;
   top: 0;
-  background: #f1f5f9;
-  color: #334155;
-  font-size: 11.5px;
+  background: #e2e8f0;
+  color: #0f172a;
+  font-size: 14px;
   font-weight: 800;
+  padding: 8px 10px;
   white-space: nowrap;
   z-index: 1;
 }
 
 .paper-table td {
-  font-size: 12px;
+  font-size: 15px;
+  padding: 8px 10px;
   vertical-align: middle;
   font-variant-numeric: tabular-nums;
 }
@@ -2588,18 +2619,19 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 .paper-empty,
 .paper-empty-sm {
   text-align: center;
-  color: #64748b;
-  font-size: 12px;
-  padding: 18px 8px;
+  color: #475569;
+  font-size: 15px;
+  font-weight: 600;
+  padding: 20px 10px;
 }
 
 .paper-prog-track {
-  width: 130px;
-  height: 6px;
+  width: 150px;
+  height: 8px;
   background: #e2e8f0;
   border-radius: 999px;
   overflow: hidden;
-  margin-top: 3px;
+  margin-top: 4px;
 }
 
 .paper-prog-fill {
@@ -2616,10 +2648,10 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
   border: 1px solid #ef4444;
   background: #fef2f2;
   color: #b91c1c;
-  font-size: 11px;
+  font-size: 13.5px;
   font-weight: 800;
-  padding: 3px 9px;
-  border-radius: 5px;
+  padding: 5px 12px;
+  border-radius: 6px;
   cursor: pointer;
 }
 
@@ -2630,9 +2662,9 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 
 .paper-reason-pill {
   display: inline-block;
-  font-size: 10.5px;
+  font-size: 13px;
   font-weight: 800;
-  padding: 2px 7px;
+  padding: 3px 10px;
   border-radius: 999px;
   white-space: nowrap;
 }
@@ -2655,8 +2687,8 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 .paper-events-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-height: 170px;
+  gap: 5px;
+  max-height: 200px;
   overflow-y: auto;
 }
 
@@ -2664,12 +2696,12 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  font-size: 11.5px;
-  padding: 4px 8px;
+  gap: 10px;
+  font-size: 14px;
+  padding: 6px 10px;
   background: #f8fafc;
-  border-left: 3px solid #94a3b8;
-  border-radius: 4px;
+  border-left: 4px solid #94a3b8;
+  border-radius: 5px;
 }
 
 .paper-event-row.ev-entry { border-left-color: #2563eb; }
@@ -2677,31 +2709,43 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 .paper-event-row.ev-kill_switch { border-left-color: #dc2626; background: #fef2f2; }
 .paper-event-row.ev-skip { border-left-color: #f59e0b; }
 
-.ev-time { color: #64748b; font-variant-numeric: tabular-nums; font-weight: 700; }
+.ev-time { color: #475569; font-variant-numeric: tabular-nums; font-weight: 700; }
 .ev-acc { font-weight: 800; color: #0f172a; }
-.ev-type { font-size: 10px; font-weight: 800; background: #e2e8f0; color: #334155; padding: 1px 6px; border-radius: 4px; }
-.ev-msg { color: #1e293b; }
+.ev-type { font-size: 12px; font-weight: 800; background: #e2e8f0; color: #1e293b; padding: 2px 8px; border-radius: 4px; }
+.ev-msg { color: #0f172a; }
 
 .paper-modal-card {
-  max-width: 560px;
+  max-width: 640px;
   width: 96%;
+  font-size: 15px;
+}
+
+.paper-modal-card .form-row label {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.paper-modal-card .form-row input,
+.paper-modal-card .form-row select {
+  font-size: 15px;
+  padding: 7px 10px;
 }
 
 .paper-form-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
-  gap: 8px 12px;
+  gap: 10px 14px;
 }
 
 .paper-chk-row {
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
+  gap: 10px;
+  font-size: 15px;
   font-weight: 700;
-  color: #1e293b;
-  padding: 4px 0;
+  color: #0f172a;
+  padding: 5px 0;
   cursor: pointer;
 }
 
@@ -2752,14 +2796,14 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 }
 
 .paper-hero-lbl {
-  font-size: 11px;
+  font-size: 13.5px;
   font-weight: 800;
-  color: #475569;
+  color: #334155;
   letter-spacing: 0.45px;
 }
 
 .paper-hero-status {
-  font-size: 28px;
+  font-size: 32px;
   font-weight: 900;
   letter-spacing: 0.6px;
   color: #334155;
@@ -2777,17 +2821,17 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 }
 
 .paper-hero-amount {
-  font-size: 32px;
+  font-size: 36px;
   font-weight: 900;
   color: #0f172a;
   font-variant-numeric: tabular-nums;
 }
 
 .paper-hero-sub {
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 700;
-  color: #475569;
-  margin-top: 2px;
+  color: #334155;
+  margin-top: 3px;
 }
 
 .paper-acc-card.acc-profit {
@@ -2824,26 +2868,26 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 }
 
 .paper-acc-pnl-val {
-  font-size: 21px;
+  font-size: 24px;
   font-weight: 900;
   font-variant-numeric: tabular-nums;
 }
 
 .paper-pl-pill {
   display: inline-block;
-  font-size: 11px;
+  font-size: 13.5px;
   font-weight: 900;
   letter-spacing: 0.4px;
-  padding: 2px 8px;
+  padding: 3px 10px;
   border-radius: 999px;
   background: #e2e8f0;
-  color: #334155;
+  color: #1e293b;
   vertical-align: middle;
 }
 
 .paper-pl-pill.sm {
-  font-size: 10px;
-  padding: 1px 6px;
+  font-size: 12px;
+  padding: 2px 8px;
 }
 
 .paper-pl-pill.profit {
@@ -2857,7 +2901,7 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
 }
 
 .paper-row-pnl-big {
-  font-size: 13.5px;
+  font-size: 15.5px;
   font-weight: 900;
   font-variant-numeric: tabular-nums;
 }
