@@ -68,6 +68,43 @@
     setTxt("paper-sum-today", fmtSignedINR(s.total_today_pnl), `paper-kpi-val ${pnlClass(s.total_today_pnl)}`);
     setTxt("paper-sum-open", String(s.open_positions || 0));
 
+    // BIG unmistakable Profit / Loss Hero Banner
+    const applyHero = (cardId, statusId, amtId, subId, val, subText, flatLabel) => {
+      const card = document.getElementById(cardId);
+      const stEl = document.getElementById(statusId);
+      const amtEl = document.getElementById(amtId);
+      const subEl = document.getElementById(subId);
+      const n = Number(val || 0);
+      const stateCls = n > 0.005 ? "profit" : (n < -0.005 ? "loss" : "flat");
+      const label = n > 0.005 ? "PROFIT" : (n < -0.005 ? "LOSS" : flatLabel);
+      if (card) card.className = `paper-hero-card ${stateCls}`;
+      if (stEl) stEl.textContent = label;
+      if (amtEl) amtEl.textContent = fmtSignedINR(n);
+      if (subEl) subEl.textContent = subText;
+    };
+    const startCap = Number(s.total_starting || 300000);
+    const totalPnl = Number(s.total_pnl || 0);
+    const totalPct = startCap > 0 ? (totalPnl / startCap) * 100 : 0;
+    const pctSign = totalPct > 0 ? "+" : "";
+    applyHero(
+      "paper-hero-total",
+      "paper-hero-total-status",
+      "paper-hero-total-amt",
+      "paper-hero-total-pct",
+      totalPnl,
+      `${pctSign}${totalPct.toFixed(2)}% on ₹${startCap.toLocaleString("en-IN")}`,
+      "NO P&L YET"
+    );
+    applyHero(
+      "paper-hero-today",
+      "paper-hero-today-status",
+      "paper-hero-today-amt",
+      "paper-hero-today-sub",
+      s.total_today_pnl,
+      `Open: ${s.open_positions || 0} • Closed: ${s.closed_trades || 0}`,
+      "NO TRADES"
+    );
+
     const badge = document.getElementById("paper-market-status");
     const dbBadge = document.getElementById("paper-db-badge");
     const dbLbl = document.getElementById("paper-db-path-lbl");
@@ -112,7 +149,9 @@
     const accounts = data.accounts || [];
     accounts.forEach((acc) => {
       const col = el("div", "col-12 col-lg-4 d-flex");
-      const card = el("div", `card paper-acc-card w-100${_filterAcc === acc.account_id ? " selected" : ""}`);
+      const totP = Number(acc.total_pnl || 0);
+      const accTone = totP > 0.005 ? " acc-profit" : (totP < -0.005 ? " acc-loss" : "");
+      const card = el("div", `card paper-acc-card w-100${accTone}${_filterAcc === acc.account_id ? " selected" : ""}`);
       card.dataset.accountId = acc.account_id;
 
       // Header row
@@ -153,6 +192,14 @@
         metaRow.appendChild(el("span", "paper-tag danger", "Daily Loss Limit Hit"));
       }
       card.appendChild(metaRow);
+
+      // Bold per-strategy Profit / Loss box
+      const pnlState = totP > 0.005 ? "profit" : (totP < -0.005 ? "loss" : "flat");
+      const pnlWord = totP > 0.005 ? "PROFIT" : (totP < -0.005 ? "LOSS" : "FLAT");
+      const pnlBox = el("div", `paper-acc-pnl-box ${pnlState}`);
+      pnlBox.appendChild(el("span", `paper-pl-pill ${pnlState}`, pnlWord));
+      pnlBox.appendChild(el("span", "paper-acc-pnl-val", fmtSignedINR(totP)));
+      card.appendChild(pnlBox);
 
       // Mini KPI grid
       const kpis = el("div", "paper-acc-kpis");
@@ -234,7 +281,11 @@
     }
 
     rows.forEach((p) => {
-      const tr = el("tr");
+      const netVal = Number(p.unrealized_net || 0);
+      const rowTone = netVal > 0.005 ? "row-profit" : (netVal < -0.005 ? "row-loss" : "");
+      const pillState = netVal > 0.005 ? "profit" : (netVal < -0.005 ? "loss" : "flat");
+      const pillWord = netVal > 0.005 ? "PROFIT" : (netVal < -0.005 ? "LOSS" : "FLAT");
+      const tr = el("tr", rowTone);
       tr.appendChild(el("td", "fw-bold", accMap[p.account_id] || p.account_id));
       const instTd = el("td");
       instTd.appendChild(el("div", "fw-bold", p.instrument));
@@ -256,7 +307,10 @@
       tr.appendChild(progTd);
 
       tr.appendChild(el("td", `text-end fw-bold ${pnlClass(p.unrealized_gross)}`, fmtSignedINR(p.unrealized_gross)));
-      tr.appendChild(el("td", `text-end fw-bold ${pnlClass(p.unrealized_net)}`, fmtSignedINR(p.unrealized_net)));
+      const netTd = el("td", `text-end fw-bold ${pnlClass(netVal)}`);
+      netTd.appendChild(el("span", `paper-pl-pill sm ${pillState}`, pillWord));
+      netTd.appendChild(el("span", "paper-row-pnl-big", ` ${fmtSignedINR(netVal)}`));
+      tr.appendChild(netTd);
 
       const actTd = el("td", "text-end");
       const exitBtn = el("button", "paper-btn-exit", "Exit");
@@ -303,7 +357,11 @@
     }
 
     rows.forEach((t) => {
-      const tr = el("tr");
+      const tNet = Number(t.net_pnl || 0);
+      const tTone = tNet > 0.005 ? "row-profit" : (tNet < -0.005 ? "row-loss" : "");
+      const tState = tNet > 0.005 ? "profit" : (tNet < -0.005 ? "loss" : "flat");
+      const tWord = tNet > 0.005 ? "PROFIT" : (tNet < -0.005 ? "LOSS" : "FLAT");
+      const tr = el("tr", tTone);
       tr.appendChild(el("td", "paper-sub-line", `${(t.entry_time || "").slice(11, 16)} → ${(t.exit_time || "").slice(11, 16)}`));
       tr.appendChild(el("td", "fw-bold", accMap[t.account_id] || t.account_id));
       const instTd = el("td");
@@ -314,7 +372,11 @@
       tr.appendChild(el("td", "text-end", String(t.qty)));
       tr.appendChild(el("td", "text-end", `₹${fmtINR(t.entry_price)} → ₹${fmtINR(t.exit_price)}`));
       tr.appendChild(el("td", "text-end", `₹${fmtINR(t.total_charges)}`));
-      tr.appendChild(el("td", `text-end fw-bold ${pnlClass(t.net_pnl)}`, `${fmtSignedINR(t.net_pnl)} (${Number(t.return_pct || 0).toFixed(2)}%)`));
+      const tNetTd = el("td", `text-end fw-bold ${pnlClass(tNet)}`);
+      tNetTd.appendChild(el("span", `paper-pl-pill sm ${tState}`, tWord));
+      tNetTd.appendChild(el("span", "paper-row-pnl-big", ` ${fmtSignedINR(tNet)}`));
+      tNetTd.appendChild(el("div", "paper-sub-line", `(${Number(t.return_pct || 0).toFixed(2)}%)`));
+      tr.appendChild(tNetTd);
       const reasonCls = /target/i.test(t.exit_reason) ? "win" : (/stop/i.test(t.exit_reason) ? "loss" : "neutral");
       const rTd = el("td");
       rTd.appendChild(el("span", `paper-reason-pill ${reasonCls}`, t.exit_reason));

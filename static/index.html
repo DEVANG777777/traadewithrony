@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TradeWithRony — Angel One SmartAPI Live Terminal</title>
   <link rel="stylesheet" href="/static/vendor/bootstrap.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=39" />
+  <link rel="stylesheet" href="/static/styles.css?v=40" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -474,6 +474,29 @@
         </div>
       </div>
 
+      <div class="paper-pnl-hero" id="paper-pnl-hero">
+        <div class="paper-hero-card flat" id="paper-hero-total">
+          <div class="paper-hero-left">
+            <span class="paper-hero-lbl">TOTAL P&amp;L (ALL 3 STRATEGIES)</span>
+            <span class="paper-hero-status" id="paper-hero-total-status">NO P&amp;L YET</span>
+          </div>
+          <div class="paper-hero-right">
+            <span class="paper-hero-amount" id="paper-hero-total-amt">₹0.00</span>
+            <span class="paper-hero-sub" id="paper-hero-total-pct">0.00% on ₹3,00,000</span>
+          </div>
+        </div>
+        <div class="paper-hero-card flat" id="paper-hero-today">
+          <div class="paper-hero-left">
+            <span class="paper-hero-lbl">TODAY P&amp;L</span>
+            <span class="paper-hero-status" id="paper-hero-today-status">NO TRADES</span>
+          </div>
+          <div class="paper-hero-right">
+            <span class="paper-hero-amount" id="paper-hero-today-amt">₹0.00</span>
+            <span class="paper-hero-sub" id="paper-hero-today-sub">Open: 0 &bull; Closed: 0</span>
+          </div>
+        </div>
+      </div>
+
       <div class="row g-2" id="paper-accounts-grid"></div>
 
       <div class="card paper-panel-card">
@@ -669,7 +692,7 @@
   <script src="/static/vendor/bootstrap.bundle.min.js"></script>
   <script src="/static/drawings.js?v=3"></script>
   <script src="/static/nifty_signals.js?v=3"></script>
-  <script src="/static/paper.js?v=3"></script>
+  <script src="/static/paper.js?v=4"></script>
   <script src="/static/app.js?v=42"></script>
 </body>
 </html>

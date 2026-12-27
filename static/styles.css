@@ -2710,3 +2710,174 @@ body.charts-only-mode .chart-panel-card .rsi-badge {
     grid-template-columns: 1fr;
   }
 }
+
+/* BIG Unmistakable Profit / Loss Hero Banner & Badges (Terminal 3) */
+.paper-pnl-hero {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 10px;
+}
+
+.paper-hero-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 20px;
+  border-radius: 12px;
+  border: 2px solid #cbd5e1;
+  background: #f8fafc;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+}
+
+.paper-hero-card.profit {
+  background: linear-gradient(135deg, #ecfdf5 0%, #dcfce7 100%);
+  border-color: #16a34a;
+}
+
+.paper-hero-card.loss {
+  background: linear-gradient(135deg, #fef2f2 0%, #fee2e2 100%);
+  border-color: #dc2626;
+}
+
+.paper-hero-left,
+.paper-hero-right {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.paper-hero-right {
+  text-align: right;
+}
+
+.paper-hero-lbl {
+  font-size: 11px;
+  font-weight: 800;
+  color: #475569;
+  letter-spacing: 0.45px;
+}
+
+.paper-hero-status {
+  font-size: 28px;
+  font-weight: 900;
+  letter-spacing: 0.6px;
+  color: #334155;
+  margin-top: 2px;
+}
+
+.paper-hero-card.profit .paper-hero-status,
+.paper-hero-card.profit .paper-hero-amount {
+  color: #15803d;
+}
+
+.paper-hero-card.loss .paper-hero-status,
+.paper-hero-card.loss .paper-hero-amount {
+  color: #b91c1c;
+}
+
+.paper-hero-amount {
+  font-size: 32px;
+  font-weight: 900;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-hero-sub {
+  font-size: 12px;
+  font-weight: 700;
+  color: #475569;
+  margin-top: 2px;
+}
+
+.paper-acc-card.acc-profit {
+  border-color: #4ade80;
+  background: linear-gradient(180deg, #f0fdf4 0%, #ffffff 42%);
+}
+
+.paper-acc-card.acc-loss {
+  border-color: #f87171;
+  background: linear-gradient(180deg, #fef2f2 0%, #ffffff 42%);
+}
+
+.paper-acc-pnl-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+}
+
+.paper-acc-pnl-box.profit {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #15803d;
+}
+
+.paper-acc-pnl-box.loss {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #b91c1c;
+}
+
+.paper-acc-pnl-val {
+  font-size: 21px;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-pl-pill {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+  vertical-align: middle;
+}
+
+.paper-pl-pill.sm {
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
+.paper-pl-pill.profit {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.paper-pl-pill.loss {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.paper-row-pnl-big {
+  font-size: 13.5px;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-table tr.row-profit > td {
+  background-color: #f0fdf4;
+}
+
+.paper-table tr.row-loss > td {
+  background-color: #fef2f2;
+}
+
+@media (max-width: 900px) {
+  .paper-pnl-hero {
+    grid-template-columns: 1fr;
+  }
+  .paper-hero-status {
+    font-size: 22px;
+  }
+  .paper-hero-amount {
+    font-size: 25px;
+  }
+}

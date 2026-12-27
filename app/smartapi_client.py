@@ -2635,7 +2635,9 @@ class SmartAPILiveClient:
                         "ltp": ltp_s,
                     }
 
-            # Resolve ATM option quotes for matched stocks
+            # Resolve ATM option quotes for matched stocks (+ auto-seed/subscribe for unattended Option-mode bot)
+            atm_seed: List[str] = []
+            atm_sub: List[str] = []
             for sym, m in stock_matches_map.items():
                 if sym not in self.strikes_by_name:
                     continue
@@ -2648,7 +2650,13 @@ class SmartAPILiveClient:
                     meta = self.nfo_options.get((sym, atm_s, ot))
                     if not meta:
                         continue
-                    o_ltp = float(self.quotes.get(meta["token"], {}).get("ltp") or 0.0)
+                    tok = str(meta.get("token") or "")
+                    if tok:
+                        if tok not in self._seeded_nfo_tokens and tok not in self._seeding_in_flight:
+                            atm_seed.append(tok)
+                        if tok not in self._subscribed_tokens:
+                            atm_sub.append(tok)
+                    o_ltp = float(self.quotes.get(tok, {}).get("ltp") or 0.0)
                     if o_ltp > 0:
                         c_name = f"{sym} {s_lbl} {ot}"
                         stock_options[f"{sym}:{ot}"] = {
@@ -2658,6 +2666,8 @@ class SmartAPILiveClient:
                             "ltp": o_ltp,
                             "lot_size": ls,
                         }
+            if atm_seed or atm_sub:
+                self._ensure_nfo_tokens_seeded_and_subscribed(atm_seed, atm_sub)
 
         return {
             "mode": "live",
