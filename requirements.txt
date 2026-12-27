@@ -1,0 +1,10 @@
+fastapi==0.141.1
+uvicorn==0.52.4
+smartapi-python==1.5.5
+pyotp==2.10.0
+python-dotenv==1.2.2
+requests==2.34.2
+websockets==17.1
+websocket-client==1.9.2
+numpy==2.5.1
+logzero==1.7.0
