@@ -112,8 +112,15 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 @app.middleware("http")
 async def _static_cache_headers(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith("/static/"):
+    path = request.url.path
+    if path.startswith("/static/vendor/"):
         response.headers.setdefault("Cache-Control", "public, max-age=604800")
+    elif path.startswith("/static/"):
+        # Always revalidate app CSS/JS so Desktop App gets updates immediately without manual Ctrl+Shift+R
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    elif path == "/":
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
     return response
 
 
