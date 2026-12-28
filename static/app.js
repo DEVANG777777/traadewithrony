@@ -1354,6 +1354,14 @@
     }, 90);
   }
 
+  const btnAppRefresh = document.getElementById("btn-app-refresh");
+  if (btnAppRefresh) {
+    btnAppRefresh.addEventListener("click", () => {
+      const target = `${window.location.origin}/?terminal=${state.terminal}&_r=${Date.now()}`;
+      window.location.replace(target);
+    });
+  }
+
   [btnTerm1, btnTerm2, btnTerm3].forEach((el) => {
     if (!el) return;
     el.addEventListener("click", (e) => {
