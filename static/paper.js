@@ -130,7 +130,7 @@
         badge.textContent = "SIM AUTO-BOT ACTIVE (Demo Feed)";
         badge.className = "paper-status-pill sim";
       } else if (m.market_open) {
-        badge.textContent = `LIVE MARKET • ★${m.stock_match_count || 0} • ★★${m.dstar_match_count || 0}`;
+        badge.textContent = "LIVE MARKET • 3 Nifty Strategies Active";
         badge.className = "paper-status-pill live";
       } else {
         badge.textContent = "Market Closed — Auto-Bot Armed for Next Session";
@@ -182,12 +182,20 @@
       // Meta badges
       const metaRow = el("div", "paper-acc-meta");
       metaRow.appendChild(el("span", "paper-tag mode", `Mode: ${MODE_LABEL[acc.trade_mode] || acc.trade_mode}`));
-      if (acc.trade_mode === "option" || acc.trade_mode === "both") {
-        metaRow.appendChild(el("span", "paper-tag", `${acc.option_lots} Lot • SL ${acc.sl_pct}% / Tgt ${acc.target_pct}%`));
+      const isPdh = String(acc.account_id || "").startsWith("nifty_pdh_");
+      if (isPdh) {
+        metaRow.appendChild(el("span", "paper-tag", `${acc.option_lots} Lot • SL ${acc.spot_sl_pct} / Tgt ${acc.spot_target_pct} pts`));
+      } else if (acc.account_id === "nifty_signal") {
+        metaRow.appendChild(el("span", "paper-tag", `${acc.option_lots} Lot • 1:2 RR • Cutoff ${acc.entry_cutoff_time || "14:45"}`));
+      } else {
+        if (acc.trade_mode === "option" || acc.trade_mode === "both") {
+          metaRow.appendChild(el("span", "paper-tag", `${acc.option_lots} Lot • SL ${acc.sl_pct}% / Tgt ${acc.target_pct}%`));
+        }
+        if (acc.trade_mode === "spot" || acc.trade_mode === "both") {
+          metaRow.appendChild(el("span", "paper-tag", `₹${Number(acc.per_trade_capital).toLocaleString("en-IN")}/tr • SL ${acc.spot_sl_pct}% / Tgt ${acc.spot_target_pct}%`));
+        }
       }
-      if (acc.trade_mode === "spot" || acc.trade_mode === "both") {
-        metaRow.appendChild(el("span", "paper-tag", `₹${Number(acc.per_trade_capital).toLocaleString("en-IN")}/tr • SL ${acc.spot_sl_pct}% / Tgt ${acc.spot_target_pct}%`));
-      }
+      metaRow.appendChild(el("span", `paper-tag${acc.trailing_sl ? " mode" : ""}`, acc.trailing_sl ? "TSL ON (+1R BE)" : "TSL OFF"));
       if (acc.kill_switched_today) {
         metaRow.appendChild(el("span", "paper-tag danger", "Daily Loss Limit Hit"));
       }
@@ -298,7 +306,11 @@
       tr.appendChild(el("td", "text-end fw-bold", `₹${fmtINR(p.current_ltp)}`));
 
       const progTd = el("td");
-      progTd.appendChild(el("div", "paper-sub-line", `SL ₹${fmtINR(p.sl_price)} → Tgt ₹${fmtINR(p.target_price)}`));
+      if (Number(p.sl_spot || 0) > 0) {
+        progTd.appendChild(el("div", "paper-sub-line", `Spot SL ₹${fmtINR(p.sl_spot)} → Tgt ₹${fmtINR(p.target_spot)}`));
+      } else {
+        progTd.appendChild(el("div", "paper-sub-line", `SL ₹${fmtINR(p.sl_price)} → Tgt ₹${fmtINR(p.target_price)}`));
+      }
       const barWrap = el("div", "paper-prog-track");
       const barFill = el("div", `paper-prog-fill ${pnlClass(p.unrealized_net)}`);
       barFill.style.width = `${Math.max(0, Math.min(100, Number(p.progress_pct || 0)))}%`;
@@ -448,9 +460,11 @@
     document.getElementById("ps-max-open").value = acc.max_open_trades;
     document.getElementById("ps-daily-loss").value = acc.daily_loss_limit;
     const cutEl = document.getElementById("ps-entry-cutoff");
-    if (cutEl) cutEl.value = acc.entry_cutoff_time || (acc.account_id === "nifty_signal" ? "15:00" : "10:30");
+    if (cutEl) cutEl.value = acc.entry_cutoff_time || (acc.account_id === "nifty_signal" ? "14:45" : "13:30");
     document.getElementById("ps-sq-time").value = acc.auto_square_off_time || "15:15";
     document.getElementById("ps-charges").checked = Boolean(acc.include_charges);
+    const tslEl = document.getElementById("ps-tsl");
+    if (tslEl) tslEl.checked = Boolean(acc.trailing_sl);
     document.getElementById("ps-slippage").value = acc.slippage_pct;
     modal.classList.remove("hidden");
   }
@@ -519,6 +533,7 @@
           entry_cutoff_time: document.getElementById("ps-entry-cutoff")?.value || undefined,
           auto_square_off_time: document.getElementById("ps-sq-time").value,
           include_charges: document.getElementById("ps-charges").checked,
+          trailing_sl: Boolean(document.getElementById("ps-tsl")?.checked),
           slippage_pct: Number(document.getElementById("ps-slippage").value),
         };
         try {

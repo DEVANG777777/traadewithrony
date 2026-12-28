@@ -821,6 +821,8 @@ class MarketSimulator:
             "nifty_ltp": nifty_ltp,
             "nifty_options": nifty_options,
             "nifty_signal": nifty_sig,
+            "nifty_5m_signal": nifty_sig,
+            "nifty_pdh_signal": nifty_sig,
             "stock_ltps": stock_ltps,
             "stock_options": stock_options,
             "stock_matches": stock_matches,

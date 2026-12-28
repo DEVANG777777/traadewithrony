@@ -231,6 +231,7 @@ class PaperAccountSettingsPayload(BaseModel):
     auto_square_off_time: str | None = None
     include_charges: bool | None = None
     slippage_pct: float | None = None
+    trailing_sl: bool | None = None
 
 
 class PaperResetPayload(BaseModel):

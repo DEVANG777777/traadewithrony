@@ -27,67 +27,70 @@ PAPER_DB_PATH = LIVE_PAPER_DB_PATH
 
 DEFAULT_ACCOUNTS: List[Dict[str, Any]] = [
     {
-        "account_id": "nifty_signal",
-        "label": "Strategy A — T1 Nifty Signal",
-        "short_label": "T1 Nifty",
-        "description": "9-EMA Cross + Vol (> prev 2) + RSI(14) + 3-OTM OI (1:2 RR)",
+        "account_id": "nifty_pdh_50",
+        "label": "Strategy 1 — Nifty 15m PDH/PDL (50/100)",
+        "short_label": "PDH 50/100",
+        "description": "15m Prev Day High/Low Breakout • SL 50 / Tgt 100 pts • 1/day (61d PF 1.63)",
         "enabled": 1,
-        "trade_mode": "option",  # spot | option | both
+        "trade_mode": "option",
         "starting_capital": 100000.0,
-        "per_trade_capital": 25000.0,
+        "per_trade_capital": 50000.0,
         "option_lots": 1,
         "sl_pct": 15.0,
         "target_pct": 30.0,
-        "spot_sl_pct": 0.35,
-        "spot_target_pct": 0.70,
+        "spot_sl_pct": 50.0,       # Index SL points for Nifty PDH/PDL
+        "spot_target_pct": 100.0,  # Index Target points for Nifty PDH/PDL
         "max_open_trades": 1,
         "daily_loss_limit": 5000.0,
-        "entry_cutoff_time": "15:00",
+        "entry_cutoff_time": "13:30",
         "auto_square_off_time": "15:15",
         "include_charges": 1,
-        "slippage_pct": 0.10,
+        "slippage_pct": 0.05,
+        "trailing_sl": 0,
     },
     {
-        "account_id": "stock_star",
-        "label": "Strategy B — T2 Stock ★",
-        "short_label": "Stock ★",
-        "description": "9:15 candle Low/High vs 9 EMA + Volume > Prev Day Max Vol",
+        "account_id": "nifty_pdh_75",
+        "label": "Strategy 2 — Nifty 15m PDH/PDL (75/150)",
+        "short_label": "PDH 75/150",
+        "description": "15m Prev Day High/Low Breakout • SL 75 / Tgt 150 pts • 1/day (61d PF 1.69)",
         "enabled": 1,
-        "trade_mode": "spot",  # spot | option | both
+        "trade_mode": "option",
         "starting_capital": 100000.0,
-        "per_trade_capital": 20000.0,
+        "per_trade_capital": 50000.0,
+        "option_lots": 1,
+        "sl_pct": 20.0,
+        "target_pct": 40.0,
+        "spot_sl_pct": 75.0,       # Index SL points for Nifty PDH/PDL
+        "spot_target_pct": 150.0,  # Index Target points for Nifty PDH/PDL
+        "max_open_trades": 1,
+        "daily_loss_limit": 6000.0,
+        "entry_cutoff_time": "13:30",
+        "auto_square_off_time": "15:15",
+        "include_charges": 1,
+        "slippage_pct": 0.05,
+        "trailing_sl": 0,
+    },
+    {
+        "account_id": "nifty_signal",
+        "label": "Strategy 3 — Nifty 5m 9EMA+Vol+RSI",
+        "short_label": "5m 9EMA+Vol",
+        "description": "5m 9-EMA Cross + Vol (>prev 2) + RSI(14) • 1:2 RR • +1R TSL ON (41d PF 1.53)",
+        "enabled": 1,
+        "trade_mode": "option",
+        "starting_capital": 100000.0,
+        "per_trade_capital": 50000.0,
         "option_lots": 1,
         "sl_pct": 15.0,
         "target_pct": 30.0,
-        "spot_sl_pct": 0.50,
-        "spot_target_pct": 1.00,
-        "max_open_trades": 3,
-        "daily_loss_limit": 3000.0,
-        "entry_cutoff_time": "10:30",
+        "spot_sl_pct": 40.0,
+        "spot_target_pct": 80.0,
+        "max_open_trades": 1,
+        "daily_loss_limit": 5000.0,
+        "entry_cutoff_time": "14:45",
         "auto_square_off_time": "15:15",
         "include_charges": 1,
-        "slippage_pct": 0.10,
-    },
-    {
-        "account_id": "stock_dstar",
-        "label": "Strategy C — T2 Stock ★★",
-        "short_label": "Stock ★★",
-        "description": "9:15 ★ Strategy + Option Chain 3-OTM OI Confirmation",
-        "enabled": 1,
-        "trade_mode": "spot",  # spot | option | both
-        "starting_capital": 100000.0,
-        "per_trade_capital": 20000.0,
-        "option_lots": 1,
-        "sl_pct": 15.0,
-        "target_pct": 30.0,
-        "spot_sl_pct": 0.50,
-        "spot_target_pct": 1.00,
-        "max_open_trades": 3,
-        "daily_loss_limit": 3000.0,
-        "entry_cutoff_time": "10:30",
-        "auto_square_off_time": "15:15",
-        "include_charges": 1,
-        "slippage_pct": 0.10,
+        "slippage_pct": 0.05,
+        "trailing_sl": 1,
     },
 ]
 
@@ -182,7 +185,8 @@ class PaperTradingEngine:
                     entry_cutoff_time TEXT NOT NULL DEFAULT '10:30',
                     auto_square_off_time TEXT NOT NULL DEFAULT '15:15',
                     include_charges INTEGER NOT NULL DEFAULT 1,
-                    slippage_pct REAL NOT NULL DEFAULT 0.10,
+                    slippage_pct REAL NOT NULL DEFAULT 0.05,
+                    trailing_sl INTEGER NOT NULL DEFAULT 0,
                     kill_switched_date TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT ''
                 );
@@ -210,7 +214,11 @@ class PaperTradingEngine:
                     capital_used REAL NOT NULL DEFAULT 0.0,
                     signal_reason TEXT NOT NULL DEFAULT '',
                     signal_key TEXT NOT NULL DEFAULT '',
-                    mode TEXT NOT NULL DEFAULT 'simulation'
+                    mode TEXT NOT NULL DEFAULT 'simulation',
+                    spot_entry REAL NOT NULL DEFAULT 0.0,
+                    sl_spot REAL NOT NULL DEFAULT 0.0,
+                    target_spot REAL NOT NULL DEFAULT 0.0,
+                    spot_dir TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS paper_trades (
@@ -264,8 +272,19 @@ class PaperTradingEngine:
             )
             cols = {r["name"] for r in con.execute("PRAGMA table_info(paper_accounts)").fetchall()}
             if "entry_cutoff_time" not in cols:
-                con.execute("ALTER TABLE paper_accounts ADD COLUMN entry_cutoff_time TEXT NOT NULL DEFAULT '10:30'")
-                con.execute("UPDATE paper_accounts SET entry_cutoff_time = '15:00' WHERE account_id = 'nifty_signal'")
+                con.execute("ALTER TABLE paper_accounts ADD COLUMN entry_cutoff_time TEXT NOT NULL DEFAULT '13:30'")
+            if "trailing_sl" not in cols:
+                con.execute("ALTER TABLE paper_accounts ADD COLUMN trailing_sl INTEGER NOT NULL DEFAULT 0")
+                con.execute("UPDATE paper_accounts SET trailing_sl = 1 WHERE account_id = 'nifty_signal'")
+            pcols = {r["name"] for r in con.execute("PRAGMA table_info(paper_positions)").fetchall()}
+            for cname, cdef in (
+                ("spot_entry", "REAL NOT NULL DEFAULT 0.0"),
+                ("sl_spot", "REAL NOT NULL DEFAULT 0.0"),
+                ("target_spot", "REAL NOT NULL DEFAULT 0.0"),
+                ("spot_dir", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if cname not in pcols:
+                    con.execute(f"ALTER TABLE paper_positions ADD COLUMN {cname} {cdef}")
             now_s = _fmt_ts(_now_ist())
             for acc in DEFAULT_ACCOUNTS:
                 con.execute(
@@ -275,8 +294,8 @@ class PaperTradingEngine:
                         starting_capital, cash_balance, per_trade_capital, option_lots,
                         sl_pct, target_pct, spot_sl_pct, spot_target_pct,
                         max_open_trades, daily_loss_limit, entry_cutoff_time, auto_square_off_time,
-                        include_charges, slippage_pct, kill_switched_date, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
+                        include_charges, slippage_pct, trailing_sl, kill_switched_date, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
                     """,
                     (
                         acc["account_id"], acc["label"], acc["short_label"], acc["description"],
@@ -284,9 +303,24 @@ class PaperTradingEngine:
                         acc["per_trade_capital"], acc["option_lots"], acc["sl_pct"], acc["target_pct"],
                         acc["spot_sl_pct"], acc["spot_target_pct"], acc["max_open_trades"],
                         acc["daily_loss_limit"], acc["entry_cutoff_time"], acc["auto_square_off_time"],
-                        acc["include_charges"], acc["slippage_pct"], now_s,
+                        acc["include_charges"], acc["slippage_pct"], acc["trailing_sl"], now_s,
                     ),
                 )
+            # Keep existing nifty_signal balance/history intact while upgrading its label to the winning 5m strategy
+            con.execute(
+                """
+                UPDATE paper_accounts SET
+                    label = ?, short_label = ?, description = ?, trailing_sl = 1, entry_cutoff_time = '14:45'
+                WHERE account_id = 'nifty_signal'
+                """,
+                (
+                    "Strategy 3 — Nifty 5m 9EMA+Vol+RSI",
+                    "5m 9EMA+Vol",
+                    "5m 9-EMA Cross + Vol (>prev 2) + RSI(14) • 1:2 RR • +1R TSL ON (41d PF 1.53)",
+                ),
+            )
+            # Pause legacy stock accounts cleanly
+            con.execute("UPDATE paper_accounts SET enabled = 0 WHERE account_id IN ('stock_star', 'stock_dstar')")
             con.commit()
 
     def _log_event(self, con: sqlite3.Connection, account_id: str, event_type: str, message: str) -> None:
@@ -392,6 +426,10 @@ class PaperTradingEngine:
         now_dt: datetime,
         override_sl: Optional[float] = None,
         override_target: Optional[float] = None,
+        spot_entry: float = 0.0,
+        sl_spot: float = 0.0,
+        target_spot: float = 0.0,
+        spot_dir: str = "",
     ) -> Optional[str]:
         account_id = acc["account_id"]
         if raw_price <= 0:
@@ -514,14 +552,17 @@ class PaperTradingEngine:
                 account_id, trade_date, symbol, instrument, instrument_type, direction,
                 option_type, strike, lot_size, lots, qty, entry_time, signal_price,
                 entry_price, current_ltp, sl_price, target_price, entry_charges,
-                capital_used, signal_reason, signal_key, mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                capital_used, signal_reason, signal_key, mode,
+                spot_entry, sl_spot, target_spot, spot_dir
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 account_id, trade_date, symbol, instrument, instrument_type, direction,
                 option_type, float(strike or 0.0), ls, lots, qty, _fmt_ts(now_dt),
                 round(raw_price, 2), entry_price, round(raw_price, 2), sl_price, target_price,
                 entry_charges, capital_used, signal_reason[:160], signal_key, mode,
+                round(float(spot_entry or 0.0), 2), round(float(sl_spot or 0.0), 2),
+                round(float(target_spot or 0.0), 2), str(spot_dir or ""),
             ),
         )
         con.execute(
@@ -577,30 +618,56 @@ class PaperTradingEngine:
                 else:
                     ltp = float(pos["current_ltp"] or pos["entry_price"])
 
-                # Smart Breakeven Trailing Stop-Loss: lock SL to entry once price reaches +1R (halfway to target)
-                entry_p = float(pos["entry_price"])
-                sl_p = float(pos["sl_price"])
-                tgt_p = float(pos["target_price"])
-                if pos["direction"] == "BUY" and sl_p < entry_p < tgt_p:
-                    half_tgt = entry_p + (tgt_p - entry_p) * 0.5
-                    if ltp >= half_tgt:
-                        con.execute("UPDATE paper_positions SET sl_price = ? WHERE id = ?", (round(entry_p, 2), pos["id"]))
-                        self._log_event(
-                            con, pos["account_id"], "TRAIL_SL",
-                            f"Breakeven Lock: {pos['instrument']} SL moved ₹{sl_p:.2f} → ₹{entry_p:.2f}",
-                        )
-                        pos = con.execute("SELECT * FROM paper_positions WHERE id = ?", (pos["id"],)).fetchone()
-                elif pos["direction"] == "SELL" and tgt_p < entry_p < sl_p:
-                    half_tgt = entry_p - (entry_p - tgt_p) * 0.5
-                    if ltp <= half_tgt:
-                        con.execute("UPDATE paper_positions SET sl_price = ? WHERE id = ?", (round(entry_p, 2), pos["id"]))
-                        self._log_event(
-                            con, pos["account_id"], "TRAIL_SL",
-                            f"Breakeven Lock: {pos['instrument']} SL moved ₹{sl_p:.2f} → ₹{entry_p:.2f}",
-                        )
-                        pos = con.execute("SELECT * FROM paper_positions WHERE id = ?", (pos["id"],)).fetchone()
+                use_tsl = bool(acc["trailing_sl"]) if "trailing_sl" in acc.keys() else False
+                pos_sl_spot = float(pos["sl_spot"] or 0.0) if "sl_spot" in pos.keys() else 0.0
+                pos_tgt_spot = float(pos["target_spot"] or 0.0) if "target_spot" in pos.keys() else 0.0
+                pos_sp_entry = float(pos["spot_entry"] or 0.0) if "spot_entry" in pos.keys() else 0.0
+                pos_sp_dir = str(pos["spot_dir"] or "") if "spot_dir" in pos.keys() else ""
+                track_by_spot = bool(pos_sl_spot > 0 and pos_tgt_spot > 0 and nifty_spot > 0 and pos["symbol"] in ("NIFTY", "NIFTY 50"))
 
-                # Check Auto Square-Off time (in live mode when market hour >= configured, or anytime on a past date)
+                # Smart Breakeven Trailing Stop-Loss (ONLY when account has trailing_sl enabled)
+                if use_tsl:
+                    if track_by_spot:
+                        if pos_sp_dir == "LONG" and pos_sl_spot < pos_sp_entry < pos_tgt_spot:
+                            half_sp = pos_sp_entry + (pos_tgt_spot - pos_sp_entry) * 0.5
+                            if nifty_spot >= half_sp:
+                                con.execute("UPDATE paper_positions SET sl_spot = ? WHERE id = ?", (round(pos_sp_entry, 2), pos["id"]))
+                                self._log_event(
+                                    con, pos["account_id"], "TRAIL_SL",
+                                    f"Breakeven Lock (Spot): {pos['instrument']} Spot SL ₹{pos_sl_spot:.2f} → ₹{pos_sp_entry:.2f}",
+                                )
+                                pos_sl_spot = pos_sp_entry
+                        elif pos_sp_dir == "SHORT" and pos_tgt_spot < pos_sp_entry < pos_sl_spot:
+                            half_sp = pos_sp_entry - (pos_sp_entry - pos_tgt_spot) * 0.5
+                            if nifty_spot <= half_sp:
+                                con.execute("UPDATE paper_positions SET sl_spot = ? WHERE id = ?", (round(pos_sp_entry, 2), pos["id"]))
+                                self._log_event(
+                                    con, pos["account_id"], "TRAIL_SL",
+                                    f"Breakeven Lock (Spot): {pos['instrument']} Spot SL ₹{pos_sl_spot:.2f} → ₹{pos_sp_entry:.2f}",
+                                )
+                                pos_sl_spot = pos_sp_entry
+                    else:
+                        entry_p = float(pos["entry_price"])
+                        sl_p = float(pos["sl_price"])
+                        tgt_p = float(pos["target_price"])
+                        if pos["direction"] == "BUY" and sl_p < entry_p < tgt_p:
+                            if ltp >= entry_p + (tgt_p - entry_p) * 0.5:
+                                con.execute("UPDATE paper_positions SET sl_price = ? WHERE id = ?", (round(entry_p, 2), pos["id"]))
+                                self._log_event(
+                                    con, pos["account_id"], "TRAIL_SL",
+                                    f"Breakeven Lock: {pos['instrument']} SL moved ₹{sl_p:.2f} → ₹{entry_p:.2f}",
+                                )
+                                pos = con.execute("SELECT * FROM paper_positions WHERE id = ?", (pos["id"],)).fetchone()
+                        elif pos["direction"] == "SELL" and tgt_p < entry_p < sl_p:
+                            if ltp <= entry_p - (entry_p - tgt_p) * 0.5:
+                                con.execute("UPDATE paper_positions SET sl_price = ? WHERE id = ?", (round(entry_p, 2), pos["id"]))
+                                self._log_event(
+                                    con, pos["account_id"], "TRAIL_SL",
+                                    f"Breakeven Lock: {pos['instrument']} SL moved ₹{sl_p:.2f} → ₹{entry_p:.2f}",
+                                )
+                                pos = con.execute("SELECT * FROM paper_positions WHERE id = ?", (pos["id"],)).fetchone()
+
+                # Check Auto Square-Off time & SL / Target (index-spot levels for Nifty backtest-matched strategies!)
                 sq_h, sq_m = _parse_hhmm(acc["auto_square_off_time"], (15, 15))
                 is_past_day = str(pos["trade_date"]) < trade_date
                 is_sq_time = (now_dt.hour, now_dt.minute) >= (sq_h, sq_m) and market_open
@@ -609,14 +676,25 @@ class PaperTradingEngine:
                     exit_reason = "EOD Auto Sq-Off"
                 elif is_sq_time:
                     exit_reason = f"{acc['auto_square_off_time']} Auto Sq-Off"
+                elif track_by_spot:
+                    if pos_sp_dir == "LONG":
+                        if nifty_spot <= pos_sl_spot:
+                            exit_reason = "Breakeven SL" if (use_tsl and abs(pos_sl_spot - pos_sp_entry) < 0.05) else "Stop-Loss"
+                        elif nifty_spot >= pos_tgt_spot:
+                            exit_reason = "Target"
+                    elif pos_sp_dir == "SHORT":
+                        if nifty_spot >= pos_sl_spot:
+                            exit_reason = "Breakeven SL" if (use_tsl and abs(pos_sl_spot - pos_sp_entry) < 0.05) else "Stop-Loss"
+                        elif nifty_spot <= pos_tgt_spot:
+                            exit_reason = "Target"
                 elif pos["direction"] == "BUY":
                     if ltp <= float(pos["sl_price"]):
-                        exit_reason = "Stop-Loss"
+                        exit_reason = "Breakeven SL" if (use_tsl and abs(float(pos["sl_price"]) - float(pos["entry_price"])) < 0.05) else "Stop-Loss"
                     elif ltp >= float(pos["target_price"]):
                         exit_reason = "Target"
                 else:
                     if ltp >= float(pos["sl_price"]):
-                        exit_reason = "Stop-Loss"
+                        exit_reason = "Breakeven SL" if (use_tsl and abs(float(pos["sl_price"]) - float(pos["entry_price"])) < 0.05) else "Stop-Loss"
                     elif ltp <= float(pos["target_price"]):
                         exit_reason = "Target"
 
@@ -651,101 +729,85 @@ class PaperTradingEngine:
                         "SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)
                     ).fetchone()
 
-            # 3. Auto-entry signals (only during NSE hours in Live mode; anytime in Simulation mode)
+            # 3. Auto-entry signals (EXACT 3 proven NIFTY strategies)
             if allow_auto_entries:
-                # Strategy A: T1 Nifty Signal (active_trade only, before square-off & cutoff time)
-                acc_n = accounts.get("nifty_signal")
-                if acc_n and int(acc_n["enabled"]) and nifty_sig:
-                    n_sq = _parse_hhmm(acc_n["auto_square_off_time"], (15, 15))
-                    n_cut = _parse_hhmm(acc_n["entry_cutoff_time"], (15, 0))
-                    n_time_ok = True if mode == "simulation" else (now_hm < n_sq and now_hm <= n_cut)
-                    sig_side = str(nifty_sig.get("side", "")).upper()
-                    sig_status = str(nifty_sig.get("outcome") or nifty_sig.get("status") or "OPEN").upper()
-                    sig_ts = int(nifty_sig.get("entry_time") or nifty_sig.get("time") or 0)
+                nifty_pdh_sig: Optional[Dict[str, Any]] = feed.get("nifty_pdh_signal")
+                nifty_5m_sig: Optional[Dict[str, Any]] = feed.get("nifty_5m_signal") or nifty_sig
+
+                def _enter_nifty_account(acc_row: sqlite3.Row, sig: Dict[str, Any], label_reason: str, sl_override_pts: float = 0.0, tgt_override_pts: float = 0.0, once_per_day: bool = False) -> None:
+                    a_sq = _parse_hhmm(acc_row["auto_square_off_time"], (15, 15))
+                    a_cut = _parse_hhmm(acc_row["entry_cutoff_time"], (14, 45))
+                    if mode == "live" and not (now_hm < a_sq and now_hm <= a_cut):
+                        return
+                    sig_side = str(sig.get("side", "")).upper()
+                    sig_status = str(sig.get("outcome") or sig.get("status") or "OPEN").upper()
+                    sig_ts = int(sig.get("entry_time") or sig.get("time") or 0)
                     sig_dt_iso = datetime.fromtimestamp(sig_ts, tz=IST).date().isoformat() if sig_ts > 0 else trade_date
-                    sig_fresh_ok = True if mode == "simulation" else (sig_ts > 0 and (now_dt.timestamp() - sig_ts) <= 180.0)
-                    # Never enter closed or stale (>180s) signals
-                    if (
-                        n_time_ok
-                        and sig_fresh_ok
+                    sig_fresh_ok = True if mode == "simulation" else (sig_ts > 0 and (now_dt.timestamp() - sig_ts) <= 360.0)
+                    if not (
+                        sig_fresh_ok
                         and sig_side in ("LONG", "SHORT")
                         and sig_status in ("OPEN", "ACTIVE")
                         and (mode == "simulation" or sig_dt_iso == trade_date)
                     ):
-                        sig_key = f"NIFTY_{sig_ts}_{sig_side}"
-                        t_mode = str(acc_n["trade_mode"])
-                        want_spot = t_mode in ("spot", "both")
-                        want_opt = t_mode in ("option", "both")
-                        opt_side = "CE" if sig_side == "LONG" else "PE"
-                        if want_spot and nifty_spot > 0:
-                            dir_s = "BUY" if sig_side == "LONG" else "SELL"
-                            self._open_position_locked(
-                                con, acc_n, trade_date, "NIFTY 50", "NIFTY 50 IDX", "SPOT", dir_s,
-                                nifty_spot, 1, "", 0.0,
-                                f"T1 Nifty {sig_side} (9EMA+Vol+RSI+OI)", sig_key, mode, now_dt,
-                                override_sl=float(nifty_sig.get("sl") or 0.0) or None,
-                                override_target=float(nifty_sig.get("target") or 0.0) or None,
-                            )
-                            acc_n = con.execute("SELECT * FROM paper_accounts WHERE account_id = 'nifty_signal'").fetchone()
-                        if want_opt and opt_side in nifty_opts:
-                            nopt = nifty_opts[opt_side]
-                            nopt_ltp = float(nopt.get("ltp") or 0.0)
-                            if nopt_ltp > 0:
-                                self._open_position_locked(
-                                    con, acc_n, trade_date, "NIFTY",
-                                    str(nopt.get("contract_name") or f"NIFTY {opt_side}"),
-                                    "OPTION", "BUY", nopt_ltp,
-                                    int(nopt.get("lot_size") or 65), opt_side,
-                                    float(nopt.get("strike") or 0.0),
-                                    f"T1 Nifty {sig_side} → {opt_side}", sig_key, mode, now_dt,
-                                )
+                        return
+                    sig_key = f"PDH_{trade_date}" if once_per_day else f"NIFTY_{sig_ts}_{sig_side}"
+                    sp_entry = float(sig.get("entry") or nifty_spot or 0.0)
+                    if sl_override_pts > 0 and tgt_override_pts > 0 and sp_entry > 0:
+                        sp_sl = round((sp_entry - sl_override_pts) if sig_side == "LONG" else (sp_entry + sl_override_pts), 2)
+                        sp_tgt = round((sp_entry + tgt_override_pts) if sig_side == "LONG" else (sp_entry - tgt_override_pts), 2)
+                    else:
+                        sp_sl = float(sig.get("sl") or 0.0)
+                        sp_tgt = float(sig.get("target") or 0.0)
 
-                # Strategy B (stock_star: stars >= 1) & Strategy C (stock_dstar: stars >= 2)
-                for acc_id, min_stars in (("stock_star", 1), ("stock_dstar", 2)):
-                    acc_s = accounts.get(acc_id)
-                    if not acc_s or not int(acc_s["enabled"]):
-                        continue
-                    s_sq = _parse_hhmm(acc_s["auto_square_off_time"], (15, 15))
-                    s_cut = _parse_hhmm(acc_s["entry_cutoff_time"], (10, 30))
-                    if mode == "live" and not (now_hm < s_sq and now_hm <= s_cut):
-                        continue
-                    t_mode = str(acc_s["trade_mode"])
+                    t_mode = str(acc_row["trade_mode"])
                     want_spot = t_mode in ("spot", "both")
                     want_opt = t_mode in ("option", "both")
-                    for m in stock_matches:
-                        stars = int(m.get("stars") or 0)
-                        if stars < min_stars:
-                            continue
-                        sym = str(m.get("symbol") or "")
-                        m_side = str(m.get("side") or "gainer").lower()
-                        if not sym:
-                            continue
-                        sig_key = m_side
-                        reason = (
-                            "★★ 9:15 EMA+Vol + 3-OTM OI" if stars >= 2 else "★ 9:15 EMA+Vol"
-                        ) + f" ({'Gainer' if m_side == 'gainer' else 'Loser'})"
-                        if want_spot:
-                            ltp_s = float(m.get("ltp") or quotes_eq.get(sym) or 0.0)
-                            if ltp_s > 0:
-                                dir_s = "SELL" if m_side == "loser" else "BUY"
-                                self._open_position_locked(
-                                    con, acc_s, trade_date, sym, f"{sym} EQ", "SPOT", dir_s,
-                                    ltp_s, 1, "", 0.0, reason, sig_key, mode, now_dt,
-                                )
-                                acc_s = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)).fetchone()
-                        if want_opt:
-                            opt_type = "PE" if m_side == "loser" else "CE"
-                            opt_info = quotes_opt.get(f"{sym}:{opt_type}")
-                            if opt_info and float(opt_info.get("ltp") or 0.0) > 0:
-                                self._open_position_locked(
-                                    con, acc_s, trade_date, sym,
-                                    str(opt_info.get("contract_name") or f"{sym} {opt_type}"),
-                                    "OPTION", "BUY", float(opt_info["ltp"]),
-                                    int(opt_info.get("lot_size") or 1), opt_type,
-                                    float(opt_info.get("strike") or 0.0),
-                                    f"{reason} → {opt_type}", sig_key, mode, now_dt,
-                                )
-                                acc_s = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)).fetchone()
+                    opt_side = "CE" if sig_side == "LONG" else "PE"
+                    if want_spot and nifty_spot > 0:
+                        dir_s = "BUY" if sig_side == "LONG" else "SELL"
+                        self._open_position_locked(
+                            con, acc_row, trade_date, "NIFTY 50", "NIFTY 50 IDX", "SPOT", dir_s,
+                            nifty_spot, 1, "", 0.0, label_reason, sig_key, mode, now_dt,
+                            override_sl=sp_sl or None, override_target=sp_tgt or None,
+                            spot_entry=sp_entry, sl_spot=sp_sl, target_spot=sp_tgt, spot_dir=sig_side,
+                        )
+                        acc_row = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (acc_row["account_id"],)).fetchone()
+                    if want_opt and opt_side in nifty_opts:
+                        nopt = nifty_opts[opt_side]
+                        nopt_ltp = float(nopt.get("ltp") or 0.0)
+                        if nopt_ltp > 0:
+                            self._open_position_locked(
+                                con, acc_row, trade_date, "NIFTY",
+                                str(nopt.get("contract_name") or f"NIFTY {opt_side}"),
+                                "OPTION", "BUY", nopt_ltp,
+                                int(nopt.get("lot_size") or 65), opt_side,
+                                float(nopt.get("strike") or 0.0),
+                                f"{label_reason} → {opt_side}", sig_key, mode, now_dt,
+                                spot_entry=sp_entry, sl_spot=sp_sl, target_spot=sp_tgt, spot_dir=sig_side,
+                            )
+
+                # Strategy 1 & 2: NIFTY 15m PDH/PDL Breakout (50/100 and 75/150)
+                if nifty_pdh_sig:
+                    for aid, sl_pts, tgt_pts in (("nifty_pdh_50", 50.0, 100.0), ("nifty_pdh_75", 75.0, 150.0)):
+                        acc_p = accounts.get(aid)
+                        if acc_p and int(acc_p["enabled"]):
+                            p_sl = float(acc_p["spot_sl_pct"] or sl_pts)
+                            p_tgt = float(acc_p["spot_target_pct"] or tgt_pts)
+                            _enter_nifty_account(
+                                acc_p, nifty_pdh_sig,
+                                f"15m PDH/PDL {nifty_pdh_sig.get('side')} ({int(p_sl)}/{int(p_tgt)})",
+                                sl_override_pts=p_sl, tgt_override_pts=p_tgt, once_per_day=True,
+                            )
+
+                # Strategy 3: NIFTY 5m 9EMA+Vol+RSI (1:2 RR, +1R Breakeven TSL ON)
+                acc_n = accounts.get("nifty_signal")
+                if acc_n and int(acc_n["enabled"]) and nifty_5m_sig:
+                    _enter_nifty_account(
+                        acc_n, nifty_5m_sig,
+                        f"5m 9EMA+Vol+RSI {nifty_5m_sig.get('side')}",
+                        once_per_day=False,
+                    )
 
             con.commit()
 
@@ -796,17 +858,18 @@ class PaperTradingEngine:
             lots = max(1, min(50, int(updates.get("option_lots", row["option_lots"]))))
             sl_pct = max(0.5, min(90.0, float(updates.get("sl_pct", row["sl_pct"]))))
             tgt_pct = max(1.0, min(500.0, float(updates.get("target_pct", row["target_pct"]))))
-            spot_sl = max(0.1, min(20.0, float(updates.get("spot_sl_pct", row["spot_sl_pct"]))))
-            spot_tgt = max(0.2, min(50.0, float(updates.get("spot_target_pct", row["spot_target_pct"]))))
+            spot_sl = max(0.1, min(500.0, float(updates.get("spot_sl_pct", row["spot_sl_pct"]))))
+            spot_tgt = max(0.2, min(1000.0, float(updates.get("spot_target_pct", row["spot_target_pct"]))))
             max_open = max(1, min(20, int(updates.get("max_open_trades", row["max_open_trades"]))))
             daily_lim = max(0.0, min(5000000.0, float(updates.get("daily_loss_limit", row["daily_loss_limit"]))))
-            cut_default = (15, 0) if account_id == "nifty_signal" else (10, 30)
+            cut_default = (14, 45) if account_id == "nifty_signal" else (13, 30)
             cut_h, cut_m = _parse_hhmm(str(updates.get("entry_cutoff_time", row["entry_cutoff_time"])).strip(), cut_default)
             cut_time = f"{cut_h:02d}:{cut_m:02d}"
             sq_time = str(updates.get("auto_square_off_time", row["auto_square_off_time"])).strip()
             sq_h, sq_m = _parse_hhmm(sq_time, (15, 15))
             sq_time = f"{sq_h:02d}:{sq_m:02d}"
             inc_chg = 1 if updates.get("include_charges", bool(row["include_charges"])) else 0
+            use_tsl = 1 if updates.get("trailing_sl", bool(row["trailing_sl"])) else 0
             slip = max(0.0, min(2.0, float(updates.get("slippage_pct", row["slippage_pct"]))))
             con.execute(
                 """
@@ -814,12 +877,12 @@ class PaperTradingEngine:
                     enabled = ?, trade_mode = ?, per_trade_capital = ?, option_lots = ?,
                     sl_pct = ?, target_pct = ?, spot_sl_pct = ?, spot_target_pct = ?,
                     max_open_trades = ?, daily_loss_limit = ?, entry_cutoff_time = ?, auto_square_off_time = ?,
-                    include_charges = ?, slippage_pct = ?, updated_at = ?
+                    include_charges = ?, slippage_pct = ?, trailing_sl = ?, updated_at = ?
                 WHERE account_id = ?
                 """,
                 (
                     enabled, t_mode, per_trade, lots, sl_pct, tgt_pct, spot_sl, spot_tgt,
-                    max_open, daily_lim, cut_time, sq_time, inc_chg, slip, _fmt_ts(_now_ist()), account_id,
+                    max_open, daily_lim, cut_time, sq_time, inc_chg, slip, use_tsl, _fmt_ts(_now_ist()), account_id,
                 ),
             )
             self._log_event(con, account_id, "CONFIG", f"Updated: Auto={'ON' if enabled else 'OFF'}, Mode={t_mode.upper()}, Lots={lots}")
@@ -978,6 +1041,7 @@ class PaperTradingEngine:
             equity = round(float(a["cash_balance"]) + invested + unreal_gross, 2)
             a["enabled"] = bool(a["enabled"])
             a["include_charges"] = bool(a["include_charges"])
+            a["trailing_sl"] = bool(a.get("trailing_sl", 0))
             a["invested"] = invested
             a["unrealized_pnl"] = unreal
             a["unrealized_gross"] = unreal_gross

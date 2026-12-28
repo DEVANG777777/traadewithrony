@@ -190,6 +190,8 @@ class SmartAPILiveClient:
         self._nifty_oi_thread: Optional[threading.Thread] = None
         self._nifty_sig_cache: Dict[str, Tuple[Tuple, Dict]] = {}
         self._bot_nifty_sig: Optional[Dict] = None
+        self._bot_nifty_5m_sig: Optional[Dict] = None
+        self._bot_nifty_pdh_sig: Optional[Dict] = None
         self._load_nifty_oi_cache()
 
         # Live tick state
@@ -1797,41 +1799,121 @@ class SmartAPILiveClient:
                 self._stop_event.wait(0.9)
 
     def _refresh_nifty_signal_bg(self) -> None:
-        """Keep Strategy A 1m Nifty bot signal fresh using futures volume, isolated from UI Price View cache."""
+        """Compute the 3 proven NIFTY bot signals independently of UI Price View filters:
+        1) 15m PDH/PDL Breakout (feeds both nifty_pdh_50 and nifty_pdh_75)
+        2) 5m 9EMA + Vol(>prev 2) + RSI(14) (feeds nifty_signal)
+        """
         try:
             now_ist = datetime.now(IST)
             if not _is_nse_market_open(now_ist):
                 return
+            today_iso = now_ist.date().isoformat()
             n_tok = INDEX_TOKENS["NIFTY 50"]["token"]
             with self._lock:
                 nifty_ltp = float(self.quotes.get(n_tok, {}).get("ltp") or 0.0)
                 fut_tok = self.nifty_fut_token
             if nifty_ltp <= 0:
                 return
-            # Fetch/read candles + Nifty Futures volume outside lock so UI cache & volume stay accurate
-            candles = [dict(c) for c in self._get_candles("NSE", n_tok, "1m", nifty_ltp, blocking=False)]
-            if not candles:
-                return
-            if fut_tok:
-                fut_candles = self._get_candles("NFO", fut_tok, "1m", nifty_ltp, blocking=False)
-                fut_vol = {c["time"]: int(c.get("volume") or 0) for c in fut_candles}
-                for c in candles:
+
+            # 1) 5m Nifty + Futures volume -> 9EMA + Vol(>prev 2) + RSI(14) signal (1:2 RR, matching 41d backtest)
+            from app.indicators import compute_ema, compute_rsi
+            c5 = [dict(c) for c in self._get_candles("NSE", n_tok, "5m", nifty_ltp, blocking=False)]
+            if fut_tok and c5:
+                fut5 = self._get_candles("NFO", fut_tok, "5m", nifty_ltp, blocking=False)
+                f_vol5 = {c["time"]: int(c.get("volume") or 0) for c in fut5}
+                for c in c5:
                     if not c.get("volume"):
-                        c["volume"] = fut_vol.get(c["time"], 0)
+                        c["volume"] = f_vol5.get(c["time"], 0)
+            sig_5m = None
+            if len(c5) >= 20:
+                closes = [float(c["close"]) for c in c5]
+                ema9 = compute_ema(closes, 9)
+                rsi14 = compute_rsi(closes, 14)
+                dts5 = [datetime.fromtimestamp(int(c["time"]), tz=IST) for c in c5]
+                # Check last closed candle (index -2) during live market
+                i = len(c5) - 2
+                if (
+                    i >= 2
+                    and dts5[i].date().isoformat() == today_iso
+                    and dts5[i - 1].date().isoformat() == today_iso
+                    and dts5[i - 2].date().isoformat() == today_iso
+                    and (9, 20) <= (dts5[i].hour, dts5[i].minute) < (14, 45)
+                    and ema9[i] is not None
+                    and rsi14[i] is not None
+                ):
+                    v = float(c5[i].get("volume") or 0)
+                    if v > 0 and v > float(c5[i - 1].get("volume") or 0) and v > float(c5[i - 2].get("volume") or 0):
+                        o, h, l, cl = float(c5[i]["open"]), float(c5[i]["high"]), float(c5[i]["low"]), float(c5[i]["close"])
+                        e, r = float(ema9[i]), float(rsi14[i])
+                        if cl > o and o < e and cl > e and r > 50.0:
+                            risk = cl - (l - 5.0)
+                            if risk > 0:
+                                sig_5m = {
+                                    "side": "LONG",
+                                    "outcome": "ACTIVE",
+                                    "entry_time": int(c5[i]["time"]),
+                                    "entry": round(cl, 2),
+                                    "sl": round(l - 5.0, 2),
+                                    "target": round(cl + 2.0 * risk, 2),
+                                }
+                        elif cl < o and o > e and cl < e and r < 50.0:
+                            risk = (h + 5.0) - cl
+                            if risk > 0:
+                                sig_5m = {
+                                    "side": "SHORT",
+                                    "outcome": "ACTIVE",
+                                    "entry_time": int(c5[i]["time"]),
+                                    "entry": round(cl, 2),
+                                    "sl": round(h + 5.0, 2),
+                                    "target": round(cl - 2.0 * risk, 2),
+                                }
+
+            # 2) 15m Nifty -> PDH / PDL Breakout (09:25-13:30 IST, matching 61d backtest)
+            c15 = [dict(c) for c in self._get_candles("NSE", n_tok, "15m", nifty_ltp, blocking=False)]
+            sig_pdh = None
+            if len(c15) >= 10:
+                by_day: Dict[str, List[Dict]] = {}
+                for bar in c15:
+                    dk = datetime.fromtimestamp(int(bar["time"]), tz=IST).date().isoformat()
+                    by_day.setdefault(dk, []).append(bar)
+                dks = sorted(by_day.keys())
+                if today_iso in by_day and dks.index(today_iso) >= 1:
+                    prev_dk = dks[dks.index(today_iso) - 1]
+                    prev_bars = by_day[prev_dk]
+                    pdh = max(float(b["high"]) for b in prev_bars)
+                    pdl = min(float(b["low"]) for b in prev_bars)
+                    today_bars = by_day[today_iso]
+                    # Evaluate only closed 15m bars today (exclude currently forming last bar)
+                    for bar in today_bars[:-1]:
+                        bdt = datetime.fromtimestamp(int(bar["time"]), tz=IST)
+                        if not ((9, 25) <= (bdt.hour, bdt.minute) <= (13, 30)):
+                            continue
+                        cl, op = float(bar["close"]), float(bar["open"])
+                        if cl > pdh and op <= pdh:
+                            sig_pdh = {
+                                "side": "LONG",
+                                "outcome": "ACTIVE",
+                                "entry_time": int(bar["time"]),
+                                "entry": round(cl, 2),
+                                "pdh": round(pdh, 2),
+                                "pdl": round(pdl, 2),
+                            }
+                            break
+                        if cl < pdl and op >= pdl:
+                            sig_pdh = {
+                                "side": "SHORT",
+                                "outcome": "ACTIVE",
+                                "entry_time": int(bar["time"]),
+                                "entry": round(cl, 2),
+                                "pdh": round(pdh, 2),
+                                "pdl": round(pdl, 2),
+                            }
+                            break
+
             with self._lock:
-                live_oc = self._build_4col_option_chain("NIFTY", nifty_ltp)
-            oi_by_time, oi_status = self._build_nifty_oi_by_time(candles, "1m", live_oc)
-            sigs = evaluate_nifty_ema9_oi_signals(
-                candles,
-                oi_by_time,
-                timeframe="1m",
-                is_market_open=True,
-                oi_status=oi_status,
-                view_dir="auto",
-                view_target=None,
-            )
-            with self._lock:
-                self._bot_nifty_sig = dict(sigs["active_trade"]) if sigs.get("active_trade") else None
+                self._bot_nifty_5m_sig = sig_5m
+                self._bot_nifty_pdh_sig = sig_pdh
+                self._bot_nifty_sig = sig_5m
         except Exception as exc:
             logger.warning("Background Nifty signal refresh failed: %s", _redact_secrets(str(exc)))
 
@@ -2600,13 +2682,10 @@ class SmartAPILiveClient:
                                     "lot_size": n_ls,
                                 }
 
-            # Nifty signal strictly from isolated bot signal slot (never clobbered by UI Price View filter)
-            if isinstance(self._bot_nifty_sig, dict):
-                nifty_signal = dict(self._bot_nifty_sig)
-            else:
-                sig_entry = self._nifty_sig_cache.get("1m")
-                if sig_entry and isinstance(sig_entry[1], dict) and sig_entry[1].get("active_trade"):
-                    nifty_signal = dict(sig_entry[1]["active_trade"])
+            # Nifty bot signals strictly from isolated slots (5m 9EMA+Vol+RSI and 15m PDH/PDL)
+            nifty_5m_signal = dict(self._bot_nifty_5m_sig) if isinstance(self._bot_nifty_5m_sig, dict) else None
+            nifty_pdh_signal = dict(self._bot_nifty_pdh_sig) if isinstance(self._bot_nifty_pdh_sig, dict) else None
+            nifty_signal = nifty_5m_signal
 
             # Strategy ★ / ★★ matches from RAM cache for today (strict ISO date comparison)
             for (sym, _tf, side_k), (_ts, strat) in self._strategy_cache.items():
@@ -2675,6 +2754,8 @@ class SmartAPILiveClient:
             "nifty_ltp": nifty_ltp,
             "nifty_options": nifty_options,
             "nifty_signal": nifty_signal,
+            "nifty_5m_signal": nifty_5m_signal,
+            "nifty_pdh_signal": nifty_pdh_signal,
             "stock_ltps": stock_ltps,
             "stock_options": stock_options,
             "stock_matches": list(stock_matches_map.values()),
