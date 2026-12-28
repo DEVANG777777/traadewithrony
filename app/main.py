@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.websockets import WebSocketState
 
+from app.backtest import run_backtest
 from app.config import BASE_DIR, get_settings, has_smartapi_credentials, save_settings_to_env
 from app.engine import engine
 from app.paper_engine import get_paper_engine
@@ -305,6 +306,33 @@ async def paper_export_csv(account_id: str, mode: str | None = None) -> Response
         content=csv_text,
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="paper_trades_{pe.db_mode}_{safe_name}.csv"'},
+    )
+
+
+class BacktestPayload(BaseModel):
+    mode: str = "nifty"  # "nifty" | "stocks"
+    capital: float = 50000.0
+    sl_pct: float = 0.75
+    target_pct: float = 1.50
+    slippage_pct: float = 0.05
+    include_charges: bool = True
+    trailing_sl: bool = True
+    use_oi_filter: bool = True
+
+
+@app.post("/api/paper/backtest", dependencies=[Depends(_check_basic_auth)])
+async def paper_backtest(payload: BacktestPayload) -> Dict:
+    return await asyncio.to_thread(
+        run_backtest,
+        engine,
+        mode=payload.mode,
+        capital=payload.capital,
+        sl_pct=payload.sl_pct,
+        target_pct=payload.target_pct,
+        slippage_pct=payload.slippage_pct,
+        include_charges=payload.include_charges,
+        trailing_sl=payload.trailing_sl,
+        use_oi_filter=payload.use_oi_filter,
     )
 
 
