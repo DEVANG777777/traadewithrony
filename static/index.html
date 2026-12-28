@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TradeWithRony — Angel One SmartAPI Live Terminal</title>
   <link rel="stylesheet" href="/static/vendor/bootstrap.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=43" />
+  <link rel="stylesheet" href="/static/styles.css?v=44" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -558,43 +558,6 @@
         </div>
       </div>
 
-      <div class="card paper-panel-card paper-bt-card">
-        <div class="paper-panel-hdr">
-          <span class="paper-panel-title">Strategy Backtest Lab (Historical Real Data)</span>
-          <span class="paper-sub-line">Charges (₹20/order + taxes) &bull; Slippage &bull; +1R Breakeven TSL &bull; Zero Live Orders</span>
-        </div>
-        <div class="paper-bt-controls">
-          <label class="bt-field"><span>Spot Capital (₹)</span><input type="number" id="bt-capital" value="50000" min="5000" step="5000" /></label>
-          <label class="bt-field"><span>SL (%)</span><input type="number" id="bt-sl" value="0.75" min="0.1" max="10" step="0.05" /></label>
-          <label class="bt-field"><span>Target (%)</span><input type="number" id="bt-tgt" value="1.50" min="0.2" max="20" step="0.05" /></label>
-          <label class="bt-field"><span>Slippage (%)</span><input type="number" id="bt-slip" value="0.05" min="0" max="1" step="0.05" /></label>
-          <label class="bt-chk"><input type="checkbox" id="bt-tsl" checked /> <span>+1R Breakeven TSL</span></label>
-          <label class="bt-chk"><input type="checkbox" id="bt-chg" checked /> <span>Charges ON</span></label>
-          <label class="bt-chk"><input type="checkbox" id="bt-oi" checked /> <span>Nifty OI Filter</span></label>
-          <button type="button" class="paper-bt-run" id="btn-bt-nifty">Run Nifty 1m / 3m / 5m</button>
-          <button type="button" class="paper-bt-run alt" id="btn-bt-stocks">Run Stock ★ (10 F&amp;O)</button>
-        </div>
-        <div id="bt-status" class="paper-sub-line mt-2">Click a Backtest button above to compare real Angel One historical performance after charges.</div>
-        <div id="bt-summary-grid" class="paper-bt-grid hidden"></div>
-        <div class="table-responsive paper-table-wrap mt-2 hidden" id="bt-table-wrap">
-          <table class="table table-sm paper-table mb-0">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Symbol</th>
-                <th>Side</th>
-                <th class="text-end">Entry &rarr; Exit</th>
-                <th class="text-end">Gross P&amp;L</th>
-                <th class="text-end">Charges</th>
-                <th class="text-end">Net P&amp;L</th>
-                <th>Exit Reason</th>
-              </tr>
-            </thead>
-            <tbody id="bt-trades-body"></tbody>
-          </table>
-        </div>
-      </div>
-
       <div class="card paper-panel-card">
         <div class="paper-panel-hdr">
           <span class="paper-panel-title">Auto-Bot Activity Log</span>
@@ -734,7 +697,7 @@
   <script src="/static/vendor/bootstrap.bundle.min.js"></script>
   <script src="/static/drawings.js?v=3"></script>
   <script src="/static/nifty_signals.js?v=3"></script>
-  <script src="/static/paper.js?v=6"></script>
+  <script src="/static/paper.js?v=7"></script>
   <script src="/static/app.js?v=43"></script>
 </body>
 </html>
