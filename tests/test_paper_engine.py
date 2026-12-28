@@ -237,6 +237,75 @@ class PaperEngineRegressionTests(unittest.TestCase):
             st2 = pe.get_state()
             self.assertEqual(sorted(p["account_id"] for p in st2["positions"]), ["stock_dstar", "stock_star"])
 
+    def test_anti_reentry_cooldown_after_manual_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "sim.db", db_mode="simulation")
+            opts = {
+                "CE": {"contract_name": "NIFTY 24200 CE", "strike": 24200.0, "option_type": "CE", "ltp": 130.0, "lot_size": 65}
+            }
+            t0 = datetime(2026, 12, 28, 13, 30, tzinfo=IST)
+            pe.step(
+                {
+                    "mode": "simulation",
+                    "market_open": True,
+                    "nifty_ltp": 24200.0,
+                    "nifty_options": opts,
+                    "nifty_signal": {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t0.timestamp()), "entry": 24200.0, "sl": 24170.0, "target": 24260.0},
+                    "stock_ltps": {},
+                    "stock_options": {},
+                    "stock_matches": [],
+                },
+                now_override=t0,
+            )
+            st1 = pe.get_state()
+            self.assertEqual(st1["summary"]["open_positions"], 1)
+            pe.exit_position(st1["positions"][0]["id"])
+            # Force exit_time to match t0 + 10s so 300s cooldown is deterministic
+            with pe._conn() as con:
+                con.execute("UPDATE paper_trades SET exit_time = ?", ((t0 + timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S"),))
+                con.commit()
+
+            # 1 second after manual exit with NEW signal timestamp -> MUST NOT re-enter!
+            pe.step(
+                {
+                    "mode": "simulation",
+                    "market_open": True,
+                    "nifty_ltp": 24200.0,
+                    "nifty_options": opts,
+                    "nifty_signal": {"side": "LONG", "outcome": "ACTIVE", "entry_time": int((t0 + timedelta(seconds=11)).timestamp()), "entry": 24200.0, "sl": 24170.0, "target": 24260.0},
+                    "stock_ltps": {},
+                    "stock_options": {},
+                    "stock_matches": [],
+                },
+                now_override=t0 + timedelta(seconds=11),
+            )
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+
+    def test_breakeven_trailing_sl_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            pe.update_account_settings("stock_star", {"slippage_pct": 0.0, "spot_sl_pct": 0.5, "spot_target_pct": 1.0})
+            t0 = datetime(2026, 12, 28, 9, 25, tzinfo=IST)
+            base_feed = {
+                "mode": "live",
+                "market_open": True,
+                "nifty_ltp": 25700.0,
+                "nifty_options": {},
+                "nifty_signal": None,
+                "stock_ltps": {"TCS": 1000.0},
+                "stock_options": {},
+                "stock_matches": [{"symbol": "TCS", "side": "gainer", "stars": 1, "ltp": 1000.0}],
+            }
+            pe.step(base_feed, now_override=t0)
+            pos = pe.get_state()["positions"][0]
+            self.assertEqual(pos["sl_price"], 995.0)
+            # Move halfway to target (1005.0 = +0.5% = +1R) -> SL MUST lock to entry 1000.0
+            f2 = dict(base_feed)
+            f2["stock_ltps"] = {"TCS": 1005.5}
+            pe.step(f2, now_override=t0 + timedelta(seconds=5))
+            pos2 = pe.get_state()["positions"][0]
+            self.assertEqual(pos2["sl_price"], 1000.0)
+
     def test_bug4_live_and_sim_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             live_pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")

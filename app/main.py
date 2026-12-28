@@ -20,12 +20,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.websockets import WebSocketState
 
-from app.config import BASE_DIR, get_settings, save_settings_to_env
+from app.config import BASE_DIR, get_settings, has_smartapi_credentials, save_settings_to_env
 from app.engine import engine
 from app.paper_engine import get_paper_engine
 
 logger = logging.getLogger("tradewithrony.main")
 _last_ticker_err_ts: float = 0.0
+_last_live_retry_ts: float = 0.0
 
 STATIC_DIR = BASE_DIR / "static"
 security = HTTPBasic(auto_error=False)
@@ -72,9 +73,20 @@ def _verify_ws_auth(ws: WebSocket) -> bool:
 
 async def _market_ticker_loop() -> None:
     """Tick the market engine and Paper Trading Auto-Bot every 1.0 second cleanly."""
-    global _last_ticker_err_ts
+    global _last_ticker_err_ts, _last_live_retry_ts
     while True:
         try:
+            # If boot happened before Wi-Fi/DNS connected, auto-retry Angel One live login every 30s
+            now_t = time.time()
+            if (
+                engine.active_mode == "simulation"
+                and (now_t - _last_live_retry_ts) >= 30.0
+                and has_smartapi_credentials()
+            ):
+                _last_live_retry_ts = now_t
+                logger.info("Retrying Angel One SmartAPI live login after boot/network fallback...")
+                await asyncio.to_thread(engine.initialize_mode)
+
             engine.tick()
             feed = await asyncio.to_thread(engine.get_paper_feed)
             pe = get_paper_engine(str(feed.get("mode", engine.active_mode)))

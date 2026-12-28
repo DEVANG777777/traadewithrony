@@ -408,6 +408,23 @@ class PaperTradingEngine:
         if dup:
             return None
 
+        # Anti-re-entry cooldown: wait 5 minutes (300s) after ANY exit on same (account, symbol)
+        last_exit = con.execute(
+            """
+            SELECT exit_time FROM paper_trades
+            WHERE account_id = ? AND symbol = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (account_id, symbol),
+        ).fetchone()
+        if last_exit and last_exit["exit_time"]:
+            try:
+                exit_dt = datetime.strptime(str(last_exit["exit_time"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+                if 0 <= (now_dt - exit_dt).total_seconds() < 300.0:
+                    return None
+            except Exception:
+                pass
+
         # Max open trades guard
         open_cnt = con.execute(
             "SELECT COUNT(*) AS c FROM paper_positions WHERE account_id = ?",
@@ -559,6 +576,29 @@ class PaperTradingEngine:
                     con.execute("UPDATE paper_positions SET current_ltp = ? WHERE id = ?", (round(ltp, 2), pos["id"]))
                 else:
                     ltp = float(pos["current_ltp"] or pos["entry_price"])
+
+                # Smart Breakeven Trailing Stop-Loss: lock SL to entry once price reaches +1R (halfway to target)
+                entry_p = float(pos["entry_price"])
+                sl_p = float(pos["sl_price"])
+                tgt_p = float(pos["target_price"])
+                if pos["direction"] == "BUY" and sl_p < entry_p < tgt_p:
+                    half_tgt = entry_p + (tgt_p - entry_p) * 0.5
+                    if ltp >= half_tgt:
+                        con.execute("UPDATE paper_positions SET sl_price = ? WHERE id = ?", (round(entry_p, 2), pos["id"]))
+                        self._log_event(
+                            con, pos["account_id"], "TRAIL_SL",
+                            f"Breakeven Lock: {pos['instrument']} SL moved ₹{sl_p:.2f} → ₹{entry_p:.2f}",
+                        )
+                        pos = con.execute("SELECT * FROM paper_positions WHERE id = ?", (pos["id"],)).fetchone()
+                elif pos["direction"] == "SELL" and tgt_p < entry_p < sl_p:
+                    half_tgt = entry_p - (entry_p - tgt_p) * 0.5
+                    if ltp <= half_tgt:
+                        con.execute("UPDATE paper_positions SET sl_price = ? WHERE id = ?", (round(entry_p, 2), pos["id"]))
+                        self._log_event(
+                            con, pos["account_id"], "TRAIL_SL",
+                            f"Breakeven Lock: {pos['instrument']} SL moved ₹{sl_p:.2f} → ₹{entry_p:.2f}",
+                        )
+                        pos = con.execute("SELECT * FROM paper_positions WHERE id = ?", (pos["id"],)).fetchone()
 
                 # Check Auto Square-Off time (in live mode when market hour >= configured, or anytime on a past date)
                 sq_h, sq_m = _parse_hhmm(acc["auto_square_off_time"], (15, 15))
