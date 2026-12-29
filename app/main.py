@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.websockets import WebSocketState
 
-from app.config import BASE_DIR, get_settings, has_smartapi_credentials, is_remote_or_proxied, save_settings_to_env
+from app.config import BASE_DIR, get_settings, has_smartapi_credentials, is_cross_site_mutation, is_remote_or_proxied, save_settings_to_env
 from app.engine import engine
 from app.paper_engine import get_paper_engine
 
@@ -105,6 +105,9 @@ async def _market_ticker_loop() -> None:
             feed = await asyncio.to_thread(engine.get_paper_feed)
             pe = get_paper_engine(str(feed.get("mode", engine.active_mode)))
             await asyncio.to_thread(pe.step, feed)
+            if engine.active_mode == "live" and hasattr(engine.live_client, "set_pinned_option_contracts"):
+                open_contracts = await asyncio.to_thread(pe.get_open_contract_names)
+                engine.live_client.set_pinned_option_contracts(open_contracts)
         except Exception:
             now_t = time.time()
             if now_t - _last_ticker_err_ts >= 30.0:
@@ -137,6 +140,17 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 @app.middleware("http")
 async def _static_cache_headers(request: Request, call_next):
+    if is_cross_site_mutation(request.method, request.url.path, request.headers):
+        logger.warning(
+            "Blocked cross-site API mutation %s %s (origin=%s, sec-fetch-site=%s)",
+            request.method, request.url.path,
+            request.headers.get("origin", ""), request.headers.get("sec-fetch-site", ""),
+        )
+        return Response(
+            content='{"detail":"Cross-site request blocked"}',
+            status_code=403,
+            media_type="application/json",
+        )
     response = await call_next(request)
     path = request.url.path
     if path.startswith("/static/vendor/"):
@@ -295,6 +309,8 @@ async def paper_reset_account(account_id: str, payload: PaperResetPayload | None
     pe = _active_paper_engine(mode)
     try:
         return await asyncio.to_thread(pe.reset_account, account_id, cap)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 

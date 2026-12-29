@@ -222,6 +222,8 @@ class SmartAPILiveClient:
         self._chart_priority_until: float = 0.0
         self._last_t2_view_ts: float = 0.0
         self._last_ws_data_ts: float = 0.0
+        self._pinned_opt_contracts: set[str] = set()
+        self._scrip_loaded_date: str = ""
         self._active_symbol: str = "RELIANCE"
         self._active_side: str = "gainer"
         self._prev_day_baselines: Dict[str, Dict] = {}
@@ -583,6 +585,7 @@ class SmartAPILiveClient:
             tmp_path.write_bytes(resp.content)
             tmp_path.replace(SCRIP_MASTER_PATH)
             self._parse_raw_scrip_master()
+            self._scrip_loaded_date = datetime.now(IST).date().isoformat()
             logger.info("Background scrip master refresh complete (%d bytes)", len(resp.content))
         except Exception as exc:
             logger.warning("Background scrip master refresh failed: %s", exc)
@@ -594,12 +597,14 @@ class SmartAPILiveClient:
         raw_stale = (not raw_exists) or ((time.time() - SCRIP_MASTER_PATH.stat().st_mtime) >= 12 * 3600)
 
         if self._load_filtered_scrip_cache(today_iso):
+            self._scrip_loaded_date = today_iso
             if raw_stale:
                 threading.Thread(target=self._refresh_scrip_master_bg, daemon=True, name="ScripMaster-Refresh").start()
             return
 
         if raw_exists:
             self._parse_raw_scrip_master()
+            self._scrip_loaded_date = today_iso
             if raw_stale:
                 threading.Thread(target=self._refresh_scrip_master_bg, daemon=True, name="ScripMaster-Refresh").start()
             return
@@ -609,6 +614,7 @@ class SmartAPILiveClient:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         SCRIP_MASTER_PATH.write_bytes(resp.content)
         self._parse_raw_scrip_master()
+        self._scrip_loaded_date = today_iso
 
     def _ingest_market_data_items(self, items: List[Dict]) -> None:
         now = time.time()
@@ -734,9 +740,31 @@ class SmartAPILiveClient:
         except Exception as exc:
             logger.warning("Core WS subscribe failed: %s", exc)
 
+    def set_pinned_option_contracts(self, names: Iterable[str]) -> None:
+        """Keep open paper-position option strikes subscribed across WS reconnects and restarts."""
+        cleaned = {str(n).strip().upper() for n in (names or []) if str(n).strip()}
+        with self._lock:
+            self._pinned_opt_contracts = cleaned
+
+    def _format_opt_contract_name(self, name: str, strike: float, opt_type: str) -> str:
+        strike_lbl = int(strike) if float(strike).is_integer() else strike
+        exp_tag = str(self.expiry_by_name.get(name, "") or "").strip().upper()
+        if exp_tag:
+            return f"{name} {exp_tag} {strike_lbl} {opt_type}"
+        return f"{name} {strike_lbl} {opt_type}"
+
     def _ensure_option_subscriptions(self, symbol: str) -> None:
         nfo_tokens: List[str] = []
         to_seed: List[str] = []
+
+        # Pinned open paper-trading option contracts (survive restart & relogin)
+        if self._pinned_opt_contracts:
+            for tok, (name, strike, opt_type) in self.token_to_opt.items():
+                if self._format_opt_contract_name(name, strike, opt_type).upper() in self._pinned_opt_contracts:
+                    if tok not in self._subscribed_tokens:
+                        nfo_tokens.append(tok)
+                    if tok not in self._seeded_nfo_tokens and tok not in self._seeding_in_flight:
+                        to_seed.append(tok)
 
         # Nifty ATM + 3 OTM CE & PE
         nifty_ltp = self.quotes.get(INDEX_TOKENS["NIFTY 50"]["token"], {}).get("ltp", 25600.0)
@@ -1753,6 +1781,11 @@ class SmartAPILiveClient:
         while not self._stop_event.is_set():
             now = time.time()
             now_ist = datetime.now(IST)
+            today_iso = now_ist.date().isoformat()
+            # Daily expiry rollover check: refresh scrip master once per new IST day if server stays running
+            if today_iso != self._scrip_loaded_date and self._scrip_loaded_date:
+                self._scrip_loaded_date = today_iso
+                threading.Thread(target=self._refresh_scrip_master_bg, daemon=True, name="ScripMaster-Rollover").start()
             market_open = _is_nse_market_open(now_ist)
             # ALWAYS evaluate live Nifty 5m & 15m PDH/PDL bot signals from RAM even during REST rate-limit backoff
             if market_open:
@@ -1896,10 +1929,10 @@ class SmartAPILiveClient:
                     pdh = max(float(b["high"]) for b in prev_bars)
                     pdl = min(float(b["low"]) for b in prev_bars)
                     today_bars = by_day[today_iso]
-                    # Evaluate only closed 15m bars today (exclude currently forming last bar)
+                    # Evaluate only closed 15m bars today (exclude currently forming last bar; 13:15 bar closes at 13:30 cutoff)
                     for bar in today_bars[:-1]:
                         bdt = datetime.fromtimestamp(int(bar["time"]), tz=IST)
-                        if not ((9, 25) <= (bdt.hour, bdt.minute) <= (13, 30)):
+                        if not ((9, 25) <= (bdt.hour, bdt.minute) <= (13, 15)):
                             continue
                         cl, op = float(bar["close"]), float(bar["open"])
                         if cl > pdh and op <= pdh:
@@ -2684,13 +2717,12 @@ class SmartAPILiveClient:
                 if ltp > 0:
                     stock_ltps[sym] = ltp
 
-            # Index live option quotes by contract name for exact open-position LTP tracking
+            # Index live option quotes by expiry-tagged contract name (prevents weekly rollover mismatch!)
             for tok, (name, strike, opt_type) in self.token_to_opt.items():
                 q_ltp = float(self.quotes.get(tok, {}).get("ltp") or 0.0)
                 if q_ltp <= 0:
                     continue
-                strike_lbl = int(strike) if float(strike).is_integer() else strike
-                c_name = f"{name} {strike_lbl} {opt_type}"
+                c_name = self._format_opt_contract_name(name, strike, opt_type)
                 ls = int(self.lotsize_by_name.get(name, 65 if name == "NIFTY" else 1) or 1)
                 stock_options[f"CONTRACT:{c_name}"] = {
                     "contract_name": c_name,
@@ -2704,14 +2736,13 @@ class SmartAPILiveClient:
             if nifty_ltp > 0 and "NIFTY" in self.strikes_by_name:
                 n_atm, _nc, _np = self._get_atm_and_otm_strikes("NIFTY", nifty_ltp)
                 if n_atm is not None:
-                    n_strike_lbl = int(n_atm) if float(n_atm).is_integer() else n_atm
                     n_ls = int(self.lotsize_by_name.get("NIFTY", 65) or 65)
                     for ot in ("CE", "PE"):
                         meta = self.nfo_options.get(("NIFTY", n_atm, ot))
                         if meta:
                             o_ltp = float(self.quotes.get(meta["token"], {}).get("ltp") or 0.0)
                             if o_ltp > 0:
-                                c_name = f"NIFTY {n_strike_lbl} {ot}"
+                                c_name = self._format_opt_contract_name("NIFTY", n_atm, ot)
                                 nifty_options[ot] = {
                                     "contract_name": c_name,
                                     "strike": float(n_atm),

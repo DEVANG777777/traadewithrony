@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import sqlite3
 import threading
 import time
@@ -151,6 +152,7 @@ class PaperTradingEngine:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._last_step_ts: float = 0.0
         self._last_stale_log_ts: float = 0.0
+        self._skip_logged_keys: set[str] = set()
         self._init_db()
 
     @contextmanager
@@ -307,12 +309,12 @@ class PaperTradingEngine:
                         acc["include_charges"], acc["slippage_pct"], acc["trailing_sl"], now_s,
                     ),
                 )
-            # Keep existing nifty_signal balance/history intact while upgrading its label to the winning 5m strategy
+            # One-time migration: upgrade legacy pre-focused nifty_signal row WITHOUT overwriting user-saved TSL/cutoff on restart
             con.execute(
                 """
                 UPDATE paper_accounts SET
                     label = ?, short_label = ?, description = ?, trailing_sl = 1, entry_cutoff_time = '14:45'
-                WHERE account_id = 'nifty_signal'
+                WHERE account_id = 'nifty_signal' AND description NOT LIKE '%41d PF 1.53%'
                 """,
                 (
                     "Strategy 3 — Nifty 5m 9EMA+Vol+RSI",
@@ -436,15 +438,15 @@ class PaperTradingEngine:
         if raw_price <= 0:
             return None
 
-        # Duplicate guard: 1 trade per (account, day, symbol, instrument_type, signal_key)
-        dup = con.execute(
+        # Duplicate guard: atomic claim works safely even if two processes share the SQLite DB
+        cur = con.execute(
             """
-            SELECT 1 FROM paper_daily_entries
-            WHERE account_id = ? AND trade_date = ? AND symbol = ? AND instrument_type = ? AND signal_key = ?
+            INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key)
+            VALUES (?, ?, ?, ?, ?)
             """,
             (account_id, trade_date, symbol, instrument_type, signal_key),
-        ).fetchone()
-        if dup:
+        )
+        if cur.rowcount == 0:
             return None
 
         # Anti-re-entry cooldown: wait 5 minutes (300s) after ANY exit on same (account, symbol)
@@ -603,6 +605,7 @@ class PaperTradingEngine:
         stock_matches: List[Dict[str, Any]] = feed.get("stock_matches") or []
 
         with self._lock, self._conn() as con:
+            con.execute("BEGIN IMMEDIATE")
             accounts = {
                 r["account_id"]: r
                 for r in con.execute("SELECT * FROM paper_accounts").fetchall()
@@ -635,8 +638,8 @@ class PaperTradingEngine:
                 pos_sp_dir = str(pos["spot_dir"] or "") if "spot_dir" in pos.keys() else ""
                 track_by_spot = bool(pos_sl_spot > 0 and pos_tgt_spot > 0 and nifty_spot > 0 and pos["symbol"] in ("NIFTY", "NIFTY 50"))
 
-                # Smart Breakeven Trailing Stop-Loss (ONLY when account has trailing_sl enabled)
-                if use_tsl:
+                # Smart Breakeven Trailing Stop-Loss (ONLY when account has trailing_sl enabled and feed is fresh)
+                if use_tsl and not feed_stale:
                     if track_by_spot:
                         if pos_sp_dir == "LONG" and pos_sl_spot < pos_sp_entry < pos_tgt_spot:
                             half_sp = pos_sp_entry + (pos_tgt_spot - pos_sp_entry) * 0.5
@@ -686,7 +689,7 @@ class PaperTradingEngine:
                     exit_reason = "Missed 15:15 (Overnight)"
                     self._log_event(
                         con, pos["account_id"], "OVERNIGHT",
-                        f"{pos['instrument']} carried from {pos['trade_date']} (app closed at 15:15); closed at next available price.",
+                        f"{pos['instrument']} carried from {pos['trade_date']} (missed 15:15 exit — app closed or WS stale); closed at next available price.",
                     )
                 elif is_sq_time:
                     exit_reason = f"{acc['auto_square_off_time']} Auto Sq-Off"
@@ -737,9 +740,20 @@ class PaperTradingEngine:
                         "UPDATE paper_accounts SET kill_switched_date = ?, updated_at = ? WHERE account_id = ?",
                         (trade_date, _fmt_ts(now_dt), acc_id),
                     )
+                    closed_ks = 0
+                    if not feed_stale:
+                        ks_positions = con.execute("SELECT * FROM paper_positions WHERE account_id = ?", (acc_id,)).fetchall()
+                        for kpos in ks_positions:
+                            kltp = float(kpos["current_ltp"] or kpos["entry_price"])
+                            self._close_position_locked(
+                                con, kpos, kltp, "Daily Loss Kill-Switch", now_dt,
+                                bool(acc["include_charges"]), float(acc["slippage_pct"] or 0.0),
+                            )
+                            closed_ks += 1
                     self._log_event(
                         con, acc_id, "KILL_SWITCH",
-                        f"Daily loss limit -₹{lim:.0f} hit (P&L ₹{day_pnl:.0f}). Auto-Bot paused today.",
+                        f"Daily loss limit -₹{lim:.0f} hit (P&L ₹{day_pnl:.0f}). Auto-Bot paused today"
+                        + (f" & closed {closed_ks} open pos." if closed_ks else "."),
                     )
                     accounts[acc_id] = con.execute(
                         "SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)
@@ -776,6 +790,22 @@ class PaperTradingEngine:
                         sp_sl = float(sig.get("sl") or 0.0)
                         sp_tgt = float(sig.get("target") or 0.0)
 
+                    # Late-entry guard: skip if spot already crossed SL or Target (prevents instant -₹72 charge whipsaw)
+                    if sp_sl > 0 and sp_tgt > 0 and nifty_spot > 0:
+                        already_past = (
+                            (sig_side == "LONG" and (nifty_spot <= sp_sl or nifty_spot >= sp_tgt))
+                            or (sig_side == "SHORT" and (nifty_spot >= sp_sl or nifty_spot <= sp_tgt))
+                        )
+                        if already_past:
+                            sk_k = f"{acc_row['account_id']}|PAST|{sig_key}"
+                            if sk_k not in self._skip_logged_keys:
+                                self._skip_logged_keys.add(sk_k)
+                                self._log_event(
+                                    con, acc_row["account_id"], "SKIP",
+                                    f"Late entry skipped ({label_reason}): spot ₹{nifty_spot:.2f} already past SL ₹{sp_sl:.2f} / Tgt ₹{sp_tgt:.2f}",
+                                )
+                            return
+
                     t_mode = str(acc_row["trade_mode"])
                     want_spot = t_mode in ("spot", "both")
                     want_opt = t_mode in ("option", "both")
@@ -789,10 +819,18 @@ class PaperTradingEngine:
                             spot_entry=sp_entry, sl_spot=sp_sl, target_spot=sp_tgt, spot_dir=sig_side,
                         )
                         acc_row = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (acc_row["account_id"],)).fetchone()
-                    if want_opt and opt_side in nifty_opts:
-                        nopt = nifty_opts[opt_side]
-                        nopt_ltp = float(nopt.get("ltp") or 0.0)
-                        if nopt_ltp > 0:
+                    if want_opt:
+                        nopt = nifty_opts.get(opt_side)
+                        nopt_ltp = float(nopt.get("ltp") or 0.0) if nopt else 0.0
+                        if not nopt or nopt_ltp <= 0:
+                            sk_k = f"{acc_row['account_id']}|NOOPT|{sig_key}"
+                            if sk_k not in self._skip_logged_keys:
+                                self._skip_logged_keys.add(sk_k)
+                                self._log_event(
+                                    con, acc_row["account_id"], "SKIP",
+                                    f"Missing live ATM {opt_side} option quote for {label_reason}",
+                                )
+                        else:
                             self._open_position_locked(
                                 con, acc_row, trade_date, "NIFTY",
                                 str(nopt.get("contract_name") or f"NIFTY {opt_side}"),
@@ -843,15 +881,15 @@ class PaperTradingEngine:
             return float(quotes_eq.get(sym) or 0.0)
         opt_type = str(pos["option_type"] or "CE")
         if sym == "NIFTY":
-            # Prefer matching contract name in nifty_opts by strike/type
+            # STRICT exact contract_name match (includes expiry tag in live mode) so rollover never mixes weeks!
             c_name = str(pos["instrument"])
             for info in nifty_opts.values():
                 if info.get("contract_name") == c_name:
                     return float(info.get("ltp") or 0.0)
-            alt = nifty_opts.get(opt_type)
-            if alt and abs(float(alt.get("strike") or 0.0) - float(pos["strike"] or 0.0)) < 1e-6:
-                return float(alt.get("ltp") or 0.0)
-            return float(quotes_opt.get(f"CONTRACT:{c_name}", {}).get("ltp") or 0.0)
+            direct = quotes_opt.get(f"CONTRACT:{c_name}")
+            if direct and float(direct.get("ltp") or 0.0) > 0:
+                return float(direct["ltp"])
+            return 0.0
         c_name = str(pos["instrument"])
         direct = quotes_opt.get(f"CONTRACT:{c_name}")
         if direct and float(direct.get("ltp") or 0.0) > 0:
@@ -905,12 +943,26 @@ class PaperTradingEngine:
             con.commit()
         return self.get_state()
 
+    def get_open_contract_names(self) -> List[str]:
+        """Return distinct open option contract names so live WS keeps them subscribed across restart/relogin."""
+        with self._lock, self._conn() as con:
+            rows = con.execute(
+                "SELECT DISTINCT instrument FROM paper_positions WHERE instrument_type = 'OPTION'"
+            ).fetchall()
+        return [str(r["instrument"]) for r in rows if r["instrument"]]
+
     def reset_account(self, account_id: str, starting_capital: Optional[float] = None) -> Dict[str, Any]:
         with self._lock, self._conn() as con:
             row = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (account_id,)).fetchone()
             if not row:
                 raise KeyError(f"Unknown account: {account_id}")
-            cap = float(starting_capital) if (starting_capital and starting_capital >= 1000) else float(row["starting_capital"])
+            if starting_capital is not None:
+                sc_val = float(starting_capital)
+                if not math.isfinite(sc_val) or sc_val < 1000.0 or sc_val > 100_000_000.0:
+                    raise ValueError("starting_capital must be finite and between 1,000 and 10,00,00,000")
+                cap = sc_val
+            else:
+                cap = float(row["starting_capital"])
             con.execute("DELETE FROM paper_positions WHERE account_id = ?", (account_id,))
             con.execute("DELETE FROM paper_trades WHERE account_id = ?", (account_id,))
             con.execute("DELETE FROM paper_daily_entries WHERE account_id = ?", (account_id,))

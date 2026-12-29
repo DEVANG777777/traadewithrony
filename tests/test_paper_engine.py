@@ -584,6 +584,149 @@ class PaperEngineFocusedNiftyTests(unittest.TestCase):
             self.assertEqual(st["trades"][0]["exit_reason"], "Missed 15:15 (Overnight)")
             self.assertTrue(any(ev["event_type"] == "OVERNIGHT" for ev in st["events"]))
 
+    def test_claude_stress_test_regressions(self) -> None:
+        from app.config import is_cross_site_mutation
+
+        # 1) Expiry rollover mismatch must NEVER resolve old week contract to next week's price
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            t0 = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": {
+                        "CE": {"contract_name": "NIFTY 30DEC2026 25700 CE", "strike": 25700.0, "option_type": "CE", "ltp": 20.0, "lot_size": 65}
+                    },
+                    "nifty_pdh_signal": {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t0.timestamp()), "entry": 25700.0, "sl": 25650.0, "target": 25800.0},
+                },
+                now_override=t0,
+            )
+            self.assertEqual(pe.get_open_contract_names(), ["NIFTY 30DEC2026 25700 CE"])
+            # Next week's same strike trades at ₹220 -> MUST NOT match old week's position!
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25705.0,
+                    "nifty_options": {
+                        "CE": {"contract_name": "NIFTY 06JAN2027 25700 CE", "strike": 25700.0, "option_type": "CE", "ltp": 220.0, "lot_size": 65}
+                    },
+                },
+                now_override=t0 + timedelta(seconds=10),
+            )
+            p50 = [p for p in pe.get_state()["positions"] if p["account_id"] == "nifty_pdh_50"][0]
+            self.assertLess(p50["current_ltp"], 30.0)
+
+        # 2) User-saved TSL OFF & custom cutoff MUST survive restart (no overwrite on _init_db)
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / "live.db"
+            pe1 = PaperTradingEngine(dbp, db_mode="live")
+            pe1.update_account_settings("nifty_signal", {"trailing_sl": False, "entry_cutoff_time": "11:00"})
+            pe2 = PaperTradingEngine(dbp, db_mode="live")
+            acc = [a for a in pe2.get_state()["accounts"] if a["account_id"] == "nifty_signal"][0]
+            self.assertFalse(acc["trailing_sl"])
+            self.assertEqual(acc["entry_cutoff_time"], "11:00")
+
+        # 3) Late entry already past SL/Target skipped + missing ATM quote logs SKIP
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            t0 = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+            # Spot 25600 already below LONG SL 25650 -> SKIPPED
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25600.0,
+                    "nifty_options": _nifty_opts(150.0),
+                    "nifty_pdh_signal": {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t0.timestamp()), "entry": 25700.0, "sl": 25650.0, "target": 25800.0},
+                },
+                now_override=t0,
+            )
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+            self.assertTrue(any("Late entry skipped" in e["message"] for e in pe.get_state()["events"]))
+
+            # Valid spot but missing CE quote -> logs SKIP
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": {},
+                    "nifty_5m_signal": {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t0.timestamp()), "entry": 25700.0, "sl": 25660.0, "target": 25780.0},
+                },
+                now_override=t0 + timedelta(seconds=5),
+            )
+            self.assertTrue(any("Missing live ATM CE" in e["message"] for e in pe.get_state()["events"]))
+
+        # 4) Stale feed MUST NOT advance Trailing SL
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            t0 = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": _nifty_opts(150.0),
+                    "nifty_5m_signal": {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t0.timestamp()), "entry": 25700.0, "sl": 25660.0, "target": 25780.0},
+                },
+                now_override=t0,
+            )
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "feed_stale": True,
+                    "feed_age_sec": 30.0,
+                    "nifty_ltp": 25760.0,
+                    "nifty_options": _nifty_opts(190.0),
+                },
+                now_override=t0 + timedelta(seconds=10),
+            )
+            self.assertEqual(pe.get_state()["positions"][0]["sl_spot"], 25660.0)
+
+        # 5) Reset capital Infinity/NaN rejected + Daily Loss Kill-Switch closes open losing position
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            with self.assertRaises(ValueError):
+                pe.reset_account("nifty_signal", float("inf"))
+            with self.assertRaises(ValueError):
+                pe.reset_account("nifty_signal", float("nan"))
+
+            pe.update_account_settings("nifty_signal", {"daily_loss_limit": 500.0})
+            t0 = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": _nifty_opts(150.0),
+                    "nifty_5m_signal": {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t0.timestamp()), "entry": 25700.0, "sl": 25600.0, "target": 25900.0},
+                },
+                now_override=t0,
+            )
+            # Option drops 150 -> 130 (-₹1,300 > -₹500 limit, spot still inside SL/Tgt) -> kill-switch MUST close!
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25680.0,
+                    "nifty_options": _nifty_opts(130.0),
+                },
+                now_override=t0 + timedelta(seconds=10),
+            )
+            st = pe.get_state()
+            self.assertEqual(st["summary"]["open_positions"], 0)
+            self.assertEqual(st["trades"][0]["exit_reason"], "Daily Loss Kill-Switch")
+
+        # 6) Cross-site mutation CSRF guard
+        self.assertTrue(is_cross_site_mutation("POST", "/api/paper/square-off-all", {"host": "127.0.0.1:8001", "origin": "https://evil.example"}))
+        self.assertTrue(is_cross_site_mutation("POST", "/api/settings", {"host": "127.0.0.1:8001", "sec-fetch-site": "cross-site"}))
+        self.assertFalse(is_cross_site_mutation("POST", "/api/paper/square-off-all", {"host": "127.0.0.1:8001", "origin": "http://127.0.0.1:8001"}))
+        self.assertFalse(is_cross_site_mutation("POST", "/api/paper/square-off-all", {"host": "127.0.0.1:8001"}))
+
     def test_config_exposes_app_host(self) -> None:
         from app.config import get_settings
         cfg = get_settings()

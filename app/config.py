@@ -236,3 +236,27 @@ def is_remote_or_proxied(headers, client_host: str = "") -> bool:
     if client_host and client_host.lower() not in _LOCAL_HOSTS:
         return True
     return False
+
+
+def is_cross_site_mutation(method: str, path: str, headers) -> bool:
+    """Block cross-site POST/PUT/DELETE/PATCH requests to /api/* (CSRF guard)."""
+    if method.upper() not in ("POST", "PUT", "PATCH", "DELETE"):
+        return False
+    if not path.startswith("/api/"):
+        return False
+    sec_fetch = (headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch == "cross-site":
+        return True
+    origin = (headers.get("origin") or "").strip().lower()
+    if origin:
+        if origin == "null":
+            return True
+        try:
+            from urllib.parse import urlparse
+            orig_host = (urlparse(origin).netloc or "").strip().lower()
+            req_host = (headers.get("host") or "").strip().lower()
+            if orig_host and req_host and orig_host != req_host:
+                return True
+        except Exception:
+            return True
+    return False
