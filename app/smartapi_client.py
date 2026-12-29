@@ -1959,9 +1959,10 @@ class SmartAPILiveClient:
                             }
                             break
 
+            # PDH/PDL stopped per user request; keep only Strategy A (5m Nifty 9EMA+Vol+RSI)
             with self._lock:
                 self._bot_nifty_5m_sig = sig_5m
-                self._bot_nifty_pdh_sig = sig_pdh
+                self._bot_nifty_pdh_sig = None
                 self._bot_nifty_sig = sig_5m
         except Exception as exc:
             logger.warning("Background Nifty signal refresh failed: %s", _redact_secrets(str(exc)))
@@ -2701,7 +2702,7 @@ class SmartAPILiveClient:
         holiday_today = is_nse_holiday(now_ist)
         market_open = _is_nse_market_open(now_ist)
         feed_age_sec = round((time.time() - self._last_ws_data_ts), 1) if self._last_ws_data_ts > 0 else 9999.0
-        feed_stale = bool(market_open and feed_age_sec > 15.0)
+        feed_stale = bool(market_open and self._last_ws_data_ts > 0 and feed_age_sec > 15.0)
         stock_ltps: Dict[str, float] = {}
         stock_options: Dict[str, Dict] = {}
         nifty_options: Dict[str, Dict] = {}

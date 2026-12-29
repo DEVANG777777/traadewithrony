@@ -144,7 +144,7 @@
         badge.className = "paper-status-pill closed";
         badge.style.cssText = "";
       } else if (m.market_open) {
-        badge.textContent = "LIVE MARKET • 3 Nifty Strategies Active";
+        badge.textContent = `LIVE MARKET • ★${m.stock_match_count || 0} • ★★${m.dstar_match_count || 0}`;
         badge.className = "paper-status-pill live";
         badge.style.cssText = "";
       } else {
@@ -206,18 +206,11 @@
       // Meta badges
       const metaRow = el("div", "paper-acc-meta");
       metaRow.appendChild(el("span", "paper-tag mode", `Mode: ${MODE_LABEL[acc.trade_mode] || acc.trade_mode}`));
-      const isPdh = String(acc.account_id || "").startsWith("nifty_pdh_");
-      if (isPdh) {
-        metaRow.appendChild(el("span", "paper-tag", `${acc.option_lots} Lot • SL ${acc.spot_sl_pct} / Tgt ${acc.spot_target_pct} pts`));
-      } else if (acc.account_id === "nifty_signal") {
-        metaRow.appendChild(el("span", "paper-tag", `${acc.option_lots} Lot • 1:2 RR • Cutoff ${acc.entry_cutoff_time || "14:45"}`));
-      } else {
-        if (acc.trade_mode === "option" || acc.trade_mode === "both") {
-          metaRow.appendChild(el("span", "paper-tag", `${acc.option_lots} Lot • SL ${acc.sl_pct}% / Tgt ${acc.target_pct}%`));
-        }
-        if (acc.trade_mode === "spot" || acc.trade_mode === "both") {
-          metaRow.appendChild(el("span", "paper-tag", `₹${Number(acc.per_trade_capital).toLocaleString("en-IN")}/tr • SL ${acc.spot_sl_pct}% / Tgt ${acc.spot_target_pct}%`));
-        }
+      if (acc.trade_mode === "option" || acc.trade_mode === "both") {
+        metaRow.appendChild(el("span", "paper-tag", `${acc.option_lots} Lot • SL ${acc.sl_pct}% / Tgt ${acc.target_pct}%`));
+      }
+      if (acc.trade_mode === "spot" || acc.trade_mode === "both") {
+        metaRow.appendChild(el("span", "paper-tag", `₹${Number(acc.per_trade_capital).toLocaleString("en-IN")}/tr • SL ${acc.spot_sl_pct}% / Tgt ${acc.spot_target_pct}%`));
       }
       metaRow.appendChild(el("span", `paper-tag${acc.trailing_sl ? " mode" : ""}`, acc.trailing_sl ? "TSL ON (+1R BE)" : "TSL OFF"));
       if (acc.kill_switched_today) {
@@ -496,7 +489,7 @@
     document.getElementById("ps-max-open").value = acc.max_open_trades;
     document.getElementById("ps-daily-loss").value = acc.daily_loss_limit;
     const cutEl = document.getElementById("ps-entry-cutoff");
-    if (cutEl) cutEl.value = acc.entry_cutoff_time || (acc.account_id === "nifty_signal" ? "14:45" : "13:30");
+    if (cutEl) cutEl.value = acc.entry_cutoff_time || (acc.account_id === "nifty_signal" ? "15:00" : "10:30");
     document.getElementById("ps-sq-time").value = acc.auto_square_off_time || "15:15";
     document.getElementById("ps-charges").checked = Boolean(acc.include_charges);
     const tslEl = document.getElementById("ps-tsl");

@@ -28,69 +28,69 @@ PAPER_DB_PATH = LIVE_PAPER_DB_PATH
 
 DEFAULT_ACCOUNTS: List[Dict[str, Any]] = [
     {
-        "account_id": "nifty_pdh_50",
-        "label": "Strategy 1 — Nifty 15m PDH/PDL (50/100)",
-        "short_label": "PDH 50/100",
-        "description": "15m Prev Day High/Low Breakout • SL 50 / Tgt 100 pts • 1/day (61d PF 1.63)",
-        "enabled": 1,
-        "trade_mode": "option",
-        "starting_capital": 100000.0,
-        "per_trade_capital": 50000.0,
-        "option_lots": 1,
-        "sl_pct": 15.0,
-        "target_pct": 30.0,
-        "spot_sl_pct": 50.0,       # Index SL points for Nifty PDH/PDL
-        "spot_target_pct": 100.0,  # Index Target points for Nifty PDH/PDL
-        "max_open_trades": 1,
-        "daily_loss_limit": 5000.0,
-        "entry_cutoff_time": "13:30",
-        "auto_square_off_time": "15:15",
-        "include_charges": 1,
-        "slippage_pct": 0.05,
-        "trailing_sl": 0,
-    },
-    {
-        "account_id": "nifty_pdh_75",
-        "label": "Strategy 2 — Nifty 15m PDH/PDL (75/150)",
-        "short_label": "PDH 75/150",
-        "description": "15m Prev Day High/Low Breakout • SL 75 / Tgt 150 pts • 1/day (61d PF 1.69)",
-        "enabled": 1,
-        "trade_mode": "option",
-        "starting_capital": 100000.0,
-        "per_trade_capital": 50000.0,
-        "option_lots": 1,
-        "sl_pct": 20.0,
-        "target_pct": 40.0,
-        "spot_sl_pct": 75.0,       # Index SL points for Nifty PDH/PDL
-        "spot_target_pct": 150.0,  # Index Target points for Nifty PDH/PDL
-        "max_open_trades": 1,
-        "daily_loss_limit": 6000.0,
-        "entry_cutoff_time": "13:30",
-        "auto_square_off_time": "15:15",
-        "include_charges": 1,
-        "slippage_pct": 0.05,
-        "trailing_sl": 0,
-    },
-    {
         "account_id": "nifty_signal",
-        "label": "Strategy 3 — Nifty 5m 9EMA+Vol+RSI",
-        "short_label": "5m 9EMA+Vol",
-        "description": "5m 9-EMA Cross + Vol (>prev 2) + RSI(14) • 1:2 RR • +1R TSL ON (41d PF 1.53)",
+        "label": "Strategy A — T1 Nifty Signal",
+        "short_label": "T1 Nifty",
+        "description": "9-EMA Cross + Vol (> prev 2) + RSI(14) + 3-OTM OI (1:2 RR)",
         "enabled": 1,
-        "trade_mode": "option",
+        "trade_mode": "option",  # spot | option | both
         "starting_capital": 100000.0,
-        "per_trade_capital": 50000.0,
+        "per_trade_capital": 25000.0,
         "option_lots": 1,
         "sl_pct": 15.0,
         "target_pct": 30.0,
-        "spot_sl_pct": 40.0,
-        "spot_target_pct": 80.0,
+        "spot_sl_pct": 0.35,
+        "spot_target_pct": 0.70,
         "max_open_trades": 1,
         "daily_loss_limit": 5000.0,
-        "entry_cutoff_time": "14:45",
+        "entry_cutoff_time": "15:00",
         "auto_square_off_time": "15:15",
         "include_charges": 1,
-        "slippage_pct": 0.05,
+        "slippage_pct": 0.10,
+        "trailing_sl": 1,
+    },
+    {
+        "account_id": "stock_star",
+        "label": "Strategy B — T2 Stock ★",
+        "short_label": "Stock ★",
+        "description": "9:15 candle Low/High vs 9 EMA + Volume > Prev Day Max Vol",
+        "enabled": 1,
+        "trade_mode": "spot",  # spot | option | both
+        "starting_capital": 100000.0,
+        "per_trade_capital": 20000.0,
+        "option_lots": 1,
+        "sl_pct": 15.0,
+        "target_pct": 30.0,
+        "spot_sl_pct": 0.50,
+        "spot_target_pct": 1.00,
+        "max_open_trades": 3,
+        "daily_loss_limit": 3000.0,
+        "entry_cutoff_time": "10:30",
+        "auto_square_off_time": "15:15",
+        "include_charges": 1,
+        "slippage_pct": 0.10,
+        "trailing_sl": 1,
+    },
+    {
+        "account_id": "stock_dstar",
+        "label": "Strategy C — T2 Stock ★★",
+        "short_label": "Stock ★★",
+        "description": "9:15 ★ Strategy + Option Chain 3-OTM OI Confirmation",
+        "enabled": 1,
+        "trade_mode": "spot",  # spot | option | both
+        "starting_capital": 100000.0,
+        "per_trade_capital": 20000.0,
+        "option_lots": 1,
+        "sl_pct": 15.0,
+        "target_pct": 30.0,
+        "spot_sl_pct": 0.50,
+        "spot_target_pct": 1.00,
+        "max_open_trades": 3,
+        "daily_loss_limit": 3000.0,
+        "entry_cutoff_time": "10:30",
+        "auto_square_off_time": "15:15",
+        "include_charges": 1,
+        "slippage_pct": 0.10,
         "trailing_sl": 1,
     },
 ]
@@ -309,21 +309,25 @@ class PaperTradingEngine:
                         acc["include_charges"], acc["slippage_pct"], acc["trailing_sl"], now_s,
                     ),
                 )
-            # One-time migration: upgrade legacy pre-focused nifty_signal row WITHOUT overwriting user-saved TSL/cutoff on restart
-            con.execute(
+            # One-time migration: restore original Strategy A/B/C & pause PDH accounts WITHOUT overwriting user toggles on future restarts
+            cur_mig = con.execute(
                 """
                 UPDATE paper_accounts SET
-                    label = ?, short_label = ?, description = ?, trailing_sl = 1, entry_cutoff_time = '14:45'
-                WHERE account_id = 'nifty_signal' AND description NOT LIKE '%41d PF 1.53%'
+                    label = ?, short_label = ?, description = ?, trailing_sl = 1, entry_cutoff_time = '15:00'
+                WHERE account_id = 'nifty_signal' AND description LIKE '%41d PF 1.53%'
                 """,
                 (
-                    "Strategy 3 — Nifty 5m 9EMA+Vol+RSI",
-                    "5m 9EMA+Vol",
-                    "5m 9-EMA Cross + Vol (>prev 2) + RSI(14) • 1:2 RR • +1R TSL ON (41d PF 1.53)",
+                    "Strategy A — T1 Nifty Signal",
+                    "T1 Nifty",
+                    "9-EMA Cross + Vol (> prev 2) + RSI(14) + 3-OTM OI (1:2 RR)",
                 ),
             )
-            # Pause legacy stock accounts cleanly
-            con.execute("UPDATE paper_accounts SET enabled = 0 WHERE account_id IN ('stock_star', 'stock_dstar')")
+            pdh_active = con.execute(
+                "SELECT COUNT(*) AS c FROM paper_accounts WHERE account_id IN ('nifty_pdh_50', 'nifty_pdh_75') AND enabled = 1"
+            ).fetchone()["c"]
+            if cur_mig.rowcount > 0 or int(pdh_active) > 0:
+                con.execute("UPDATE paper_accounts SET enabled = 1, trailing_sl = 1 WHERE account_id IN ('stock_star', 'stock_dstar')")
+                con.execute("UPDATE paper_accounts SET enabled = 0 WHERE account_id IN ('nifty_pdh_50', 'nifty_pdh_75')")
             con.commit()
 
     def _log_event(self, con: sqlite3.Connection, account_id: str, event_type: str, message: str) -> None:
@@ -623,12 +627,13 @@ class PaperTradingEngine:
             }
 
             if feed_stale and market_open and (now_t - self._last_stale_log_ts) >= 60.0:
-                self._last_stale_log_ts = now_t
                 age = float(feed.get("feed_age_sec", 0.0) or 0.0)
-                self._log_event(
-                    con, "nifty_signal", "STALE_FEED",
-                    f"Live WebSocket feed stale ({age:.0f}s without ticks) — Auto-Bot entries & SL/Tgt checks paused.",
-                )
+                if age < 9000.0:
+                    self._last_stale_log_ts = now_t
+                    self._log_event(
+                        con, "nifty_signal", "STALE_FEED",
+                        f"Live WebSocket feed stale ({age:.0f}s without ticks) — Auto-Bot entries & SL/Tgt checks paused.",
+                    )
 
             # 1. Update live LTP on all open positions & check auto-exit rules
             open_rows = con.execute("SELECT * FROM paper_positions").fetchall()
@@ -786,118 +791,139 @@ class PaperTradingEngine:
                         "SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)
                     ).fetchone()
 
-            # 3. Auto-entry signals (EXACT 3 proven NIFTY strategies)
+            # 3. Auto-entry signals (Original 3 strategies: A = T1 Nifty, B = T2 Stock ★, C = T2 Stock ★★)
             if allow_auto_entries:
-                nifty_pdh_sig: Optional[Dict[str, Any]] = feed.get("nifty_pdh_signal")
-                nifty_5m_sig: Optional[Dict[str, Any]] = feed.get("nifty_5m_signal") or nifty_sig
+                nifty_sig_use: Optional[Dict[str, Any]] = feed.get("nifty_signal") or feed.get("nifty_5m_signal")
 
-                def _enter_nifty_account(acc_row: sqlite3.Row, sig: Dict[str, Any], label_reason: str, sl_override_pts: float = 0.0, tgt_override_pts: float = 0.0, once_per_day: bool = False) -> None:
-                    a_sq = _parse_hhmm(acc_row["auto_square_off_time"], (15, 15))
-                    a_cut = _parse_hhmm(acc_row["entry_cutoff_time"], (14, 45))
-                    if mode == "live" and not (now_hm < a_sq and now_hm <= a_cut):
-                        return
-                    sig_side = str(sig.get("side", "")).upper()
-                    sig_status = str(sig.get("outcome") or sig.get("status") or "OPEN").upper()
-                    sig_ts = int(sig.get("entry_time") or sig.get("time") or 0)
+                # Strategy A: T1 Nifty Signal
+                acc_n = accounts.get("nifty_signal")
+                if acc_n and int(acc_n["enabled"]) and nifty_sig_use:
+                    a_sq = _parse_hhmm(acc_n["auto_square_off_time"], (15, 15))
+                    a_cut = _parse_hhmm(acc_n["entry_cutoff_time"], (15, 0))
+                    n_time_ok = True if mode == "simulation" else (now_hm < a_sq and now_hm <= a_cut)
+                    sig_side = str(nifty_sig_use.get("side", "")).upper()
+                    sig_status = str(nifty_sig_use.get("outcome") or nifty_sig_use.get("status") or "OPEN").upper()
+                    sig_ts = int(nifty_sig_use.get("entry_time") or nifty_sig_use.get("time") or 0)
                     sig_dt_iso = datetime.fromtimestamp(sig_ts, tz=IST).date().isoformat() if sig_ts > 0 else trade_date
                     sig_fresh_ok = True if mode == "simulation" else (sig_ts > 0 and (now_dt.timestamp() - sig_ts) <= 420.0)
-                    if not (
-                        sig_fresh_ok
+                    if (
+                        n_time_ok
+                        and sig_fresh_ok
                         and sig_side in ("LONG", "SHORT")
                         and sig_status in ("OPEN", "ACTIVE")
                         and (mode == "simulation" or sig_dt_iso == trade_date)
                     ):
-                        return
-                    sig_key = f"PDH_{trade_date}" if once_per_day else f"NIFTY_{sig_ts}_{sig_side}"
-                    sp_entry = float(sig.get("entry") or nifty_spot or 0.0)
-                    if sl_override_pts > 0 and tgt_override_pts > 0 and sp_entry > 0:
-                        sp_sl = round((sp_entry - sl_override_pts) if sig_side == "LONG" else (sp_entry + sl_override_pts), 2)
-                        sp_tgt = round((sp_entry + tgt_override_pts) if sig_side == "LONG" else (sp_entry - tgt_override_pts), 2)
-                    else:
-                        sp_sl = float(sig.get("sl") or 0.0)
-                        sp_tgt = float(sig.get("target") or 0.0)
+                        sig_key = f"NIFTY_{sig_ts}_{sig_side}"
+                        sp_entry = float(nifty_sig_use.get("entry") or nifty_spot or 0.0)
+                        sp_sl = float(nifty_sig_use.get("sl") or 0.0)
+                        sp_tgt = float(nifty_sig_use.get("target") or 0.0)
+                        label_reason = f"T1 Nifty {sig_side} (9EMA+Vol+RSI)"
 
-                    # Late-entry guard: skip & permanently consume signal if spot already crossed SL or Target
-                    if sp_sl > 0 and sp_tgt > 0 and nifty_spot > 0:
-                        already_past = (
-                            (sig_side == "LONG" and (nifty_spot <= sp_sl or nifty_spot >= sp_tgt))
-                            or (sig_side == "SHORT" and (nifty_spot >= sp_sl or nifty_spot <= sp_tgt))
-                        )
+                        already_past = False
+                        if sp_sl > 0 and sp_tgt > 0 and nifty_spot > 0:
+                            already_past = (
+                                (sig_side == "LONG" and (nifty_spot <= sp_sl or nifty_spot >= sp_tgt))
+                                or (sig_side == "SHORT" and (nifty_spot >= sp_sl or nifty_spot <= sp_tgt))
+                            )
                         if already_past:
                             con.execute(
                                 "INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key) VALUES (?, ?, ?, ?, ?)",
-                                (acc_row["account_id"], trade_date, "NIFTY", "OPTION" if str(acc_row["trade_mode"]) == "option" else "SPOT", sig_key),
+                                ("nifty_signal", trade_date, "NIFTY", "OPTION" if str(acc_n["trade_mode"]) == "option" else "SPOT", sig_key),
                             )
-                            if str(acc_row["trade_mode"]) == "both":
+                            if str(acc_n["trade_mode"]) == "both":
                                 con.execute(
                                     "INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key) VALUES (?, ?, ?, ?, ?)",
-                                    (acc_row["account_id"], trade_date, "NIFTY 50", "SPOT", sig_key),
+                                    ("nifty_signal", trade_date, "NIFTY 50", "SPOT", sig_key),
                                 )
-                            sk_k = f"{acc_row['account_id']}|PAST|{sig_key}"
+                            sk_k = f"nifty_signal|PAST|{sig_key}"
                             if sk_k not in self._skip_logged_keys:
                                 self._skip_logged_keys.add(sk_k)
                                 self._log_event(
-                                    con, acc_row["account_id"], "SKIP",
+                                    con, "nifty_signal", "SKIP",
                                     f"Late entry skipped ({label_reason}): spot ₹{nifty_spot:.2f} already past SL ₹{sp_sl:.2f} / Tgt ₹{sp_tgt:.2f}",
                                 )
-                            return
+                        else:
+                            t_mode = str(acc_n["trade_mode"])
+                            want_spot = t_mode in ("spot", "both")
+                            want_opt = t_mode in ("option", "both")
+                            opt_side = "CE" if sig_side == "LONG" else "PE"
+                            if want_spot and nifty_spot > 0:
+                                dir_s = "BUY" if sig_side == "LONG" else "SELL"
+                                self._open_position_locked(
+                                    con, acc_n, trade_date, "NIFTY 50", "NIFTY 50 IDX", "SPOT", dir_s,
+                                    nifty_spot, 1, "", 0.0, label_reason, sig_key, mode, now_dt,
+                                    override_sl=sp_sl or None, override_target=sp_tgt or None,
+                                    spot_entry=sp_entry, sl_spot=sp_sl, target_spot=sp_tgt, spot_dir=sig_side,
+                                )
+                                acc_n = con.execute("SELECT * FROM paper_accounts WHERE account_id = 'nifty_signal'").fetchone()
+                            if want_opt:
+                                nopt = nifty_opts.get(opt_side)
+                                nopt_ltp = float(nopt.get("ltp") or 0.0) if nopt else 0.0
+                                if not nopt or nopt_ltp <= 0:
+                                    sk_k = f"nifty_signal|NOOPT|{sig_key}"
+                                    if sk_k not in self._skip_logged_keys:
+                                        self._skip_logged_keys.add(sk_k)
+                                        self._log_event(
+                                            con, "nifty_signal", "SKIP",
+                                            f"Missing live ATM {opt_side} option quote for {label_reason}",
+                                        )
+                                else:
+                                    self._open_position_locked(
+                                        con, acc_n, trade_date, "NIFTY",
+                                        str(nopt.get("contract_name") or f"NIFTY {opt_side}"),
+                                        "OPTION", "BUY", nopt_ltp,
+                                        int(nopt.get("lot_size") or 65), opt_side,
+                                        float(nopt.get("strike") or 0.0),
+                                        f"T1 Nifty {sig_side} → {opt_side}", sig_key, mode, now_dt,
+                                        spot_entry=sp_entry, sl_spot=sp_sl, target_spot=sp_tgt, spot_dir=sig_side,
+                                    )
 
-                    t_mode = str(acc_row["trade_mode"])
+                # Strategy B (stock_star: stars >= 1) & Strategy C (stock_dstar: stars >= 2)
+                for acc_id, min_stars in (("stock_star", 1), ("stock_dstar", 2)):
+                    acc_s = accounts.get(acc_id)
+                    if not acc_s or not int(acc_s["enabled"]):
+                        continue
+                    s_sq = _parse_hhmm(acc_s["auto_square_off_time"], (15, 15))
+                    s_cut = _parse_hhmm(acc_s["entry_cutoff_time"], (10, 30))
+                    if mode == "live" and not (now_hm < s_sq and now_hm <= s_cut):
+                        continue
+                    t_mode = str(acc_s["trade_mode"])
                     want_spot = t_mode in ("spot", "both")
                     want_opt = t_mode in ("option", "both")
-                    opt_side = "CE" if sig_side == "LONG" else "PE"
-                    if want_spot and nifty_spot > 0:
-                        dir_s = "BUY" if sig_side == "LONG" else "SELL"
-                        self._open_position_locked(
-                            con, acc_row, trade_date, "NIFTY 50", "NIFTY 50 IDX", "SPOT", dir_s,
-                            nifty_spot, 1, "", 0.0, label_reason, sig_key, mode, now_dt,
-                            override_sl=sp_sl or None, override_target=sp_tgt or None,
-                            spot_entry=sp_entry, sl_spot=sp_sl, target_spot=sp_tgt, spot_dir=sig_side,
-                        )
-                        acc_row = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (acc_row["account_id"],)).fetchone()
-                    if want_opt:
-                        nopt = nifty_opts.get(opt_side)
-                        nopt_ltp = float(nopt.get("ltp") or 0.0) if nopt else 0.0
-                        if not nopt or nopt_ltp <= 0:
-                            sk_k = f"{acc_row['account_id']}|NOOPT|{sig_key}"
-                            if sk_k not in self._skip_logged_keys:
-                                self._skip_logged_keys.add(sk_k)
-                                self._log_event(
-                                    con, acc_row["account_id"], "SKIP",
-                                    f"Missing live ATM {opt_side} option quote for {label_reason}",
+                    for m in stock_matches:
+                        stars = int(m.get("stars") or 0)
+                        if stars < min_stars:
+                            continue
+                        sym = str(m.get("symbol") or "")
+                        m_side = str(m.get("side") or "gainer").lower()
+                        if not sym:
+                            continue
+                        sig_key = m_side  # Prevents double buy when stock upgrades ★ -> ★★
+                        reason = (
+                            "★★ 9:15 EMA+Vol + 3-OTM OI" if stars >= 2 else "★ 9:15 EMA+Vol"
+                        ) + f" ({'Gainer' if m_side == 'gainer' else 'Loser'})"
+                        if want_spot:
+                            ltp_s = float(m.get("ltp") or quotes_eq.get(sym) or 0.0)
+                            if ltp_s > 0:
+                                dir_s = "SELL" if m_side == "loser" else "BUY"
+                                self._open_position_locked(
+                                    con, acc_s, trade_date, sym, f"{sym} EQ", "SPOT", dir_s,
+                                    ltp_s, 1, "", 0.0, reason, sig_key, mode, now_dt,
                                 )
-                        else:
-                            self._open_position_locked(
-                                con, acc_row, trade_date, "NIFTY",
-                                str(nopt.get("contract_name") or f"NIFTY {opt_side}"),
-                                "OPTION", "BUY", nopt_ltp,
-                                int(nopt.get("lot_size") or 65), opt_side,
-                                float(nopt.get("strike") or 0.0),
-                                f"{label_reason} → {opt_side}", sig_key, mode, now_dt,
-                                spot_entry=sp_entry, sl_spot=sp_sl, target_spot=sp_tgt, spot_dir=sig_side,
-                            )
-
-                # Strategy 1 & 2: NIFTY 15m PDH/PDL Breakout (50/100 and 75/150)
-                if nifty_pdh_sig:
-                    for aid, sl_pts, tgt_pts in (("nifty_pdh_50", 50.0, 100.0), ("nifty_pdh_75", 75.0, 150.0)):
-                        acc_p = accounts.get(aid)
-                        if acc_p and int(acc_p["enabled"]):
-                            p_sl = float(acc_p["spot_sl_pct"] or sl_pts)
-                            p_tgt = float(acc_p["spot_target_pct"] or tgt_pts)
-                            _enter_nifty_account(
-                                acc_p, nifty_pdh_sig,
-                                f"15m PDH/PDL {nifty_pdh_sig.get('side')} ({int(p_sl)}/{int(p_tgt)})",
-                                sl_override_pts=p_sl, tgt_override_pts=p_tgt, once_per_day=True,
-                            )
-
-                # Strategy 3: NIFTY 5m 9EMA+Vol+RSI (1:2 RR, +1R Breakeven TSL ON)
-                acc_n = accounts.get("nifty_signal")
-                if acc_n and int(acc_n["enabled"]) and nifty_5m_sig:
-                    _enter_nifty_account(
-                        acc_n, nifty_5m_sig,
-                        f"5m 9EMA+Vol+RSI {nifty_5m_sig.get('side')}",
-                        once_per_day=False,
-                    )
+                                acc_s = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)).fetchone()
+                        if want_opt:
+                            opt_type = "PE" if m_side == "loser" else "CE"
+                            opt_info = quotes_opt.get(f"{sym}:{opt_type}")
+                            if opt_info and float(opt_info.get("ltp") or 0.0) > 0:
+                                self._open_position_locked(
+                                    con, acc_s, trade_date, sym,
+                                    str(opt_info.get("contract_name") or f"{sym} {opt_type}"),
+                                    "OPTION", "BUY", float(opt_info["ltp"]),
+                                    int(opt_info.get("lot_size") or 1), opt_type,
+                                    float(opt_info.get("strike") or 0.0),
+                                    f"{reason} → {opt_type}", sig_key, mode, now_dt,
+                                )
+                                acc_s = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)).fetchone()
 
             con.commit()
 
@@ -952,7 +978,7 @@ class PaperTradingEngine:
             spot_tgt = max(0.2, min(1000.0, float(updates.get("spot_target_pct", row["spot_target_pct"]))))
             max_open = max(1, min(20, int(updates.get("max_open_trades", row["max_open_trades"]))))
             daily_lim = max(0.0, min(5000000.0, float(updates.get("daily_loss_limit", row["daily_loss_limit"]))))
-            cut_default = (14, 45) if account_id == "nifty_signal" else (13, 30)
+            cut_default = (15, 0) if account_id == "nifty_signal" else (10, 30)
             cut_h, cut_m = _parse_hhmm(str(updates.get("entry_cutoff_time", row["entry_cutoff_time"])).strip(), cut_default)
             cut_time = f"{cut_h:02d}:{cut_m:02d}"
             sq_time = str(updates.get("auto_square_off_time", row["auto_square_off_time"])).strip()
