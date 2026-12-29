@@ -101,5 +101,11 @@ class MarketEngine:
             return self.live_client.get_paper_feed()
         return self.simulator.get_paper_feed()
 
+    def build_today_nifty_itm_option_trades(self, auto_sq_hhmm: Tuple[int, int] = (15, 15)) -> Tuple[str, list]:
+        """Resolve today's Nifty 1m signals onto matching ITM option 1m candles (SL low, 1:1.5 RR)."""
+        if self.active_mode == "live":
+            return self.live_client.build_today_nifty_itm_option_trades(auto_sq_hhmm=auto_sq_hhmm)
+        return self.simulator.build_today_nifty_itm_option_trades(auto_sq_hhmm=auto_sq_hhmm)
+
 
 engine = MarketEngine()

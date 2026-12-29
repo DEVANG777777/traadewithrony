@@ -20,33 +20,22 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.websockets import WebSocketState
 
-from app.config import BASE_DIR, get_settings, has_smartapi_credentials, is_cross_site_mutation, is_remote_or_proxied, save_settings_to_env
+from app.config import BASE_DIR, get_settings, save_settings_to_env
 from app.engine import engine
 from app.paper_engine import get_paper_engine
 
 logger = logging.getLogger("tradewithrony.main")
 _last_ticker_err_ts: float = 0.0
-_last_live_retry_ts: float = 0.0
 
 STATIC_DIR = BASE_DIR / "static"
 security = HTTPBasic(auto_error=False)
 
 
-def _check_basic_auth(
-    request: Request,
-    credentials: HTTPBasicCredentials | None = Depends(security),
-) -> None:
+def _check_basic_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -> None:
     cfg = get_settings()
     u = cfg.get("APP_AUTH_USER", "")
     p = cfg.get("APP_AUTH_PASS", "")
     if not u or not p:
-        client_host = request.client.host if request.client else ""
-        if is_remote_or_proxied(request.headers, client_host):
-            logger.warning("Blocked remote/proxied request because APP_AUTH_USER/PASS are not set (host=%s)", request.headers.get("host", ""))
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="APP_AUTH_USER and APP_AUTH_PASS must be set in .env before exposing this app behind a domain or proxy.",
-            )
         return
     if not credentials:
         raise HTTPException(
@@ -69,10 +58,6 @@ def _verify_ws_auth(ws: WebSocket) -> bool:
     u = cfg.get("APP_AUTH_USER", "")
     p = cfg.get("APP_AUTH_PASS", "")
     if not u or not p:
-        client_host = ws.client.host if ws.client else ""
-        if is_remote_or_proxied(ws.headers, client_host):
-            logger.warning("Blocked remote/proxied WebSocket because APP_AUTH_USER/PASS are not set (host=%s)", ws.headers.get("host", ""))
-            return False
         return True
     auth = ws.headers.get("authorization", "")
     if not auth.lower().startswith("basic "):
@@ -87,27 +72,13 @@ def _verify_ws_auth(ws: WebSocket) -> bool:
 
 async def _market_ticker_loop() -> None:
     """Tick the market engine and Paper Trading Auto-Bot every 1.0 second cleanly."""
-    global _last_ticker_err_ts, _last_live_retry_ts
+    global _last_ticker_err_ts
     while True:
         try:
-            # If boot happened before Wi-Fi/DNS connected, auto-retry Angel One live login every 30s
-            now_t = time.time()
-            if (
-                engine.active_mode == "simulation"
-                and (now_t - _last_live_retry_ts) >= 30.0
-                and has_smartapi_credentials()
-            ):
-                _last_live_retry_ts = now_t
-                logger.info("Retrying Angel One SmartAPI live login after boot/network fallback...")
-                await asyncio.to_thread(engine.initialize_mode)
-
             engine.tick()
             feed = await asyncio.to_thread(engine.get_paper_feed)
             pe = get_paper_engine(str(feed.get("mode", engine.active_mode)))
             await asyncio.to_thread(pe.step, feed)
-            if engine.active_mode == "live" and hasattr(engine.live_client, "set_pinned_option_contracts"):
-                open_contracts = await asyncio.to_thread(pe.get_open_contract_names)
-                engine.live_client.set_pinned_option_contracts(open_contracts)
         except Exception:
             now_t = time.time()
             if now_t - _last_ticker_err_ts >= 30.0:
@@ -140,17 +111,6 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 @app.middleware("http")
 async def _static_cache_headers(request: Request, call_next):
-    if is_cross_site_mutation(request.method, request.url.path, request.headers):
-        logger.warning(
-            "Blocked cross-site API mutation %s %s (origin=%s, sec-fetch-site=%s)",
-            request.method, request.url.path,
-            request.headers.get("origin", ""), request.headers.get("sec-fetch-site", ""),
-        )
-        return Response(
-            content='{"detail":"Cross-site request blocked"}',
-            status_code=403,
-            media_type="application/json",
-        )
     response = await call_next(request)
     path = request.url.path
     if path.startswith("/static/vendor/"):
@@ -226,7 +186,7 @@ async def get_snapshot(
         opt_candle_type=opt_ct,
         spot_indicators=[x.strip() for x in spot_ind.split(",") if x.strip()],
         opt_indicators=[x.strip() for x in opt_ind.split(",") if x.strip()],
-        terminal=terminal,
+        terminal="1",
         nifty_tf=nifty_tf,
         nifty_candle_type=nifty_ct,
         nifty_indicators=[x.strip() for x in nifty_ind.split(",") if x.strip()],
@@ -258,7 +218,6 @@ class PaperAccountSettingsPayload(BaseModel):
     auto_square_off_time: str | None = None
     include_charges: bool | None = None
     slippage_pct: float | None = None
-    trailing_sl: bool | None = None
 
 
 class PaperResetPayload(BaseModel):
@@ -282,10 +241,6 @@ async def paper_state(mode: str | None = None) -> Dict:
     meta = {
         "mode": feed.get("mode", engine.active_mode),
         "market_open": bool(feed.get("market_open", False)),
-        "is_holiday": bool(feed.get("is_holiday", False)),
-        "feed_stale": bool(feed.get("feed_stale", False)),
-        "feed_age_sec": float(feed.get("feed_age_sec", 0.0) or 0.0),
-        "nifty_ltp": float(feed.get("nifty_ltp") or 0.0),
         "stock_match_count": len(feed.get("stock_matches") or []),
         "dstar_match_count": sum(1 for m in (feed.get("stock_matches") or []) if int(m.get("stars") or 0) >= 2),
         "has_nifty_signal": bool(feed.get("nifty_signal")),
@@ -309,8 +264,6 @@ async def paper_reset_account(account_id: str, payload: PaperResetPayload | None
     pe = _active_paper_engine(mode)
     try:
         return await asyncio.to_thread(pe.reset_account, account_id, cap)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -329,6 +282,17 @@ async def paper_square_off_all(payload: PaperSquareOffPayload | None = None, mod
     acc_id = payload.account_id if payload else None
     pe = _active_paper_engine(mode)
     return await asyncio.to_thread(pe.square_off_all, acc_id)
+
+
+@app.post("/api/paper/sync-today", dependencies=[Depends(_check_basic_auth)])
+async def paper_sync_today(mode: str | None = None) -> Dict:
+    pe = _active_paper_engine(mode)
+    sq_hhmm = await asyncio.to_thread(pe.get_account_sq_hhmm, "nifty_signal")
+    today_date, resolved = await asyncio.to_thread(engine.build_today_nifty_itm_option_trades, sq_hhmm)
+    state = await asyncio.to_thread(pe.sync_today_chart_trades, resolved, 50000.0)
+    state["synced_date"] = today_date
+    state["synced_signals"] = len(resolved)
+    return state
 
 
 @app.get("/api/paper/account/{account_id}/csv", dependencies=[Depends(_check_basic_auth)])
@@ -370,7 +334,7 @@ async def update_settings(payload: SettingsPayload) -> Dict:
         updates["ANGEL_TOTP_SECRET"] = payload.ANGEL_TOTP_SECRET
 
     save_settings_to_env(updates)
-    mode, msg = await asyncio.to_thread(engine.initialize_mode)
+    mode, msg = engine.initialize_mode()
     return {"ok": True, "active_mode": mode, "status_message": msg}
 
 
@@ -425,9 +389,7 @@ async def websocket_live(ws: WebSocket) -> None:
             return list(default)
         return [x.strip() for x in raw.split(",") if x.strip()]
 
-    term_init = qp.get("terminal", "1")
-    if term_init not in ("1", "2", "3", "all"):
-        term_init = "1"
+    term_init = "1"
     try:
         view_tgt_init = max(0.0, float(qp.get("nifty_view_target", "0") or 0.0))
     except (TypeError, ValueError):
@@ -454,7 +416,7 @@ async def websocket_live(ws: WebSocket) -> None:
         "nifty_view_target": view_tgt_init,
         "req_seq": 0,
     }
-    sent_keys = {"spot": "", "opt": "", "nifty": "", "nifty_opt": "", "nifty_sig": "", "t2_lists": "", "meta": ""}
+    sent_keys = {"spot": "", "opt": "", "nifty": "", "nifty_opt": "", "nifty_sig": "", "nifty_opt_sig": "", "t2_lists": "", "meta": ""}
     sent_strat_sigs: Dict[str, str] = {}
     send_lock = asyncio.Lock()
 
@@ -514,6 +476,7 @@ async def websocket_live(ws: WebSocket) -> None:
             snap["nifty_atm_option"] = n_op
             if not n_op.get("has_data", True):
                 sent_keys["nifty_opt"] = f"{snap.get('mode')}|NIFTY|NO_DATA"
+                sent_keys["nifty_opt_sig"] = ""
             elif n_op.get("chart"):
                 no_c = n_op["chart"].get("candles") or []
                 no_head = int(no_c[0]["time"]) if no_c else 0
@@ -524,6 +487,14 @@ async def websocket_live(ws: WebSocket) -> None:
                 else:
                     n_op["chart"] = _cap_chart_bars(n_op["chart"], 500)
                     sent_keys["nifty_opt"] = no_key
+                no_sig_obj = n_op.get("signals")
+                if no_sig_obj:
+                    no_sig_key = f"{snap.get('mode')}|{n_op.get('contract_name')}|{n_op['timeframe']}|{no_sig_obj.get('sig', '')}"
+                    if allow_delta and sent_keys["nifty_opt_sig"] == no_sig_key:
+                        n_op.pop("signals", None)
+                        n_op["signals_unchanged"] = True
+                    else:
+                        sent_keys["nifty_opt_sig"] = no_sig_key
 
         sp = snap.get("stock_spot")
         if sp and sp.get("chart"):
@@ -622,9 +593,10 @@ async def websocket_live(ws: WebSocket) -> None:
                 if isinstance(msg, dict):
                     prev_terminal = state["terminal"]
                     prev_view = (state["nifty_view_dir"], state["nifty_view_target"])
-                    for k in ("index", "symbol", "side", "spot_tf", "opt_tf", "spot_candle_type", "opt_candle_type", "terminal", "nifty_tf", "nifty_candle_type", "nifty_opt_tf", "nifty_opt_candle_type", "nifty_view_dir"):
+                    for k in ("index", "symbol", "side", "spot_tf", "opt_tf", "spot_candle_type", "opt_candle_type", "nifty_tf", "nifty_candle_type", "nifty_opt_tf", "nifty_opt_candle_type", "nifty_view_dir"):
                         if k in msg:
                             state[k] = str(msg[k])
+                    state["terminal"] = "1"
                     if "nifty_view_target" in msg:
                         try:
                             state["nifty_view_target"] = max(0.0, float(msg["nifty_view_target"] or 0.0))
@@ -641,6 +613,7 @@ async def websocket_live(ws: WebSocket) -> None:
                     if (state["nifty_view_dir"], state["nifty_view_target"]) != prev_view:
                         sent_keys["nifty_sig"] = ""
                         sent_keys["nifty_opt"] = ""
+                        sent_keys["nifty_opt_sig"] = ""
                     if "index" in msg or "side" in msg or "symbol" in msg:
                         sent_keys["t2_lists"] = ""
                     if msg.get("force_full") or state["terminal"] != prev_terminal:
@@ -649,6 +622,7 @@ async def websocket_live(ws: WebSocket) -> None:
                         sent_keys["nifty"] = ""
                         sent_keys["nifty_opt"] = ""
                         sent_keys["nifty_sig"] = ""
+                        sent_keys["nifty_opt_sig"] = ""
                         sent_keys["t2_lists"] = ""
                     if not await _safe_send(True):
                         break

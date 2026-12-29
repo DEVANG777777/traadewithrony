@@ -18,14 +18,13 @@
   function resolveInitialTerminal() {
     const params = new URLSearchParams(window.location.search);
     const qp = (params.get("terminal") || "").trim();
-    if (qp === "1" || qp === "2" || qp === "3") return qp;
+    if (qp === "1" || qp === "3") return qp;
     const h = (window.location.hash || "").toLowerCase();
     if (h === "#t1" || h === "#terminal-1") return "1";
-    if (h === "#t2" || h === "#terminal-2") return "2";
     if (h === "#t3" || h === "#terminal-3" || h === "#paper") return "3";
     try {
       const saved = window.localStorage.getItem("twr_active_terminal");
-      if (saved === "1" || saved === "2" || saved === "3") return saved;
+      if (saved === "1" || saved === "3") return saved;
     } catch {}
     return "1";
   }
@@ -87,28 +86,21 @@
 
   // Apply initial terminal visibility BEFORE creating LightweightCharts instances so visible charts mount with non-zero dimensions
   const term1View = document.getElementById("terminal-1-view");
-  const term2View = document.getElementById("terminal-2-view");
   const term3View = document.getElementById("terminal-3-view");
   const btnTerm1 = document.getElementById("btn-term-1");
-  const btnTerm2 = document.getElementById("btn-term-2");
   const btnTerm3 = document.getElementById("btn-term-3");
 
   function applyTerminalDom(term) {
-    const isT1 = term === "1";
-    const isT2 = term === "2";
     const isT3 = term === "3";
+    const isT1 = !isT3;
     if (term1View) term1View.classList.toggle("hidden", !isT1);
-    if (term2View) term2View.classList.toggle("hidden", !isT2);
     if (term3View) term3View.classList.toggle("hidden", !isT3);
     if (btnTerm1) btnTerm1.classList.toggle("active", isT1);
-    if (btnTerm2) btnTerm2.classList.toggle("active", isT2);
     if (btnTerm3) btnTerm3.classList.toggle("active", isT3);
     document.body.classList.toggle("paper-terminal-active", isT3);
     document.title = isT3
       ? "Terminal 3: Paper Trade — TradeWithRony"
-      : (isT1
-          ? "Terminal 1: Nifty Index — TradeWithRony"
-          : "Terminal 2: Stocks & Options — TradeWithRony");
+      : "Terminal 1: Nifty Index — TradeWithRony";
     if (window.TWRPaper && typeof window.TWRPaper.setActive === "function") {
       window.TWRPaper.setActive(isT3);
     }
@@ -1233,93 +1225,27 @@
     defaultVisibleBars: 50,
   });
 
-  const spotCtrl = new ChartPanelController({
-    panelId: "spot-panel",
-    priceContainerId: "spot-chart",
-    rsiWrapId: "spot-rsi-wrap",
-    rsiContainerId: "spot-rsi-chart",
-    rsiBadgeId: "spot-rsi-badge",
-    ohlcId: "spot-ohlc",
-    legendId: "spot-legend",
-    latestBtnId: "spot-latest-btn",
-    expandBtnId: "spot-expand-btn",
-    tfSelectId: "spot-tf",
-    ctSelectId: "spot-ct",
-    indBtnId: "spot-ind-btn",
-    indMenuId: "spot-ind-menu",
-    drawBtnId: "spot-draw-btn",
-    drawMenuId: "spot-draw-menu",
-    drawModeId: "spot-draw-mode",
-    drawClearId: "spot-draw-clear",
-    tfKey: "spot_tf",
-    ctKey: "spot_candle_type",
-    indKey: "spot_indicators",
-  });
+  const niftyOptSignalOverlay = window.NiftySignalOverlay
+    ? new window.NiftySignalOverlay({
+        containerEl: niftyOptCtrl.priceEl,
+        chart: niftyOptCtrl.priceChart,
+        getSeries: () => niftyOptCtrl.mainSeries,
+        getOrderedTimes: () => niftyOptCtrl.orderedTimes,
+        sigBtn: document.getElementById("nifty-opt-sig-btn"),
+        sigMenu: document.getElementById("nifty-opt-sig-menu"),
+        badgeEl: document.getElementById("nifty-opt-signal-badge"),
+        onBeforeMenuOpen: () => closeAllIndMenus(),
+        onJumpToTime: (t) => niftyOptCtrl._jumpToTime(t),
+      })
+    : null;
+  niftyOptCtrl.signalOverlay = niftyOptSignalOverlay;
 
-  const spotStratBadgeEl = document.getElementById("spot-strategy-badge");
-  if (spotStratBadgeEl) {
-    spotStratBadgeEl.addEventListener("click", () => {
-      const t = spotStratBadgeEl.dataset.firstTime;
-      if (t) spotCtrl._jumpToTime(Number(t));
-    });
-  }
-
-  const optCtrl = new ChartPanelController({
-    panelId: "opt-panel",
-    priceContainerId: "atm-option-chart",
-    rsiWrapId: "opt-rsi-wrap",
-    rsiContainerId: "opt-rsi-chart",
-    rsiBadgeId: "opt-rsi-badge",
-    ohlcId: "opt-ohlc",
-    legendId: "opt-legend",
-    latestBtnId: "opt-latest-btn",
-    expandBtnId: "opt-expand-btn",
-    tfSelectId: "opt-tf",
-    ctSelectId: "opt-ct",
-    indBtnId: "opt-ind-btn",
-    indMenuId: "opt-ind-menu",
-    drawBtnId: "opt-draw-btn",
-    drawMenuId: "opt-draw-menu",
-    drawModeId: "opt-draw-mode",
-    drawClearId: "opt-draw-clear",
-    noDataId: "opt-no-data",
-    tfKey: "opt_tf",
-    ctKey: "opt_candle_type",
-    indKey: "opt_indicators",
-  });
-
-  // Bidirectional Crosshair Sync across paired charts (Terminal 1 & Terminal 2)
+  // Bidirectional Crosshair Sync across paired Nifty charts (Terminal 1)
   niftyCtrl.peerCtrl = niftyOptCtrl;
   niftyOptCtrl.peerCtrl = niftyCtrl;
-  spotCtrl.peerCtrl = optCtrl;
-  optCtrl.peerCtrl = spotCtrl;
-
-  const onlyChartsChk = document.getElementById("chk-only-charts");
-  const onlyChartsPill = document.getElementById("only-charts-pill");
-  function setChartsOnlyMode(enabled) {
-    const flag = Boolean(enabled);
-    if (flag) {
-      if (spotCtrl.expanded) spotCtrl.setExpanded(false);
-      if (optCtrl.expanded) optCtrl.setExpanded(false);
-    }
-    document.body.classList.toggle("charts-only-mode", flag);
-    if (onlyChartsChk) onlyChartsChk.checked = flag;
-    if (onlyChartsPill) onlyChartsPill.classList.toggle("checked", flag);
-    spotCtrl._syncChartFontSize();
-    optCtrl._syncChartFontSize();
-    setTimeout(() => {
-      spotCtrl._jumpToLatest();
-      optCtrl._jumpToLatest();
-      if (spotCtrl.drawMgr) spotCtrl.drawMgr.redraw();
-      if (optCtrl.drawMgr) optCtrl.drawMgr.redraw();
-    }, 80);
-  }
-  if (onlyChartsChk) {
-    onlyChartsChk.addEventListener("change", () => setChartsOnlyMode(onlyChartsChk.checked));
-  }
 
   function switchTerminal(term) {
-    const nextTerm = term === "3" ? "3" : (term === "2" ? "2" : "1");
+    const nextTerm = term === "3" ? "3" : "1";
     state.terminal = nextTerm;
     try {
       window.localStorage.setItem("twr_active_terminal", nextTerm);
@@ -1328,21 +1254,19 @@
       window.history.replaceState(null, "", `/?terminal=${nextTerm}`);
     } catch {}
 
-    if (document.body.classList.contains("charts-only-mode")) setChartsOnlyMode(false);
     allChartCtrls.forEach((c) => {
       if (c.expanded) c.setExpanded(false);
     });
     closeAllIndMenus();
-    if (typeof idxDropdown !== "undefined" && idxDropdown) idxDropdown.classList.add("hidden");
 
     applyTerminalDom(nextTerm);
-    pushSelection(true);
     if (nextTerm === "3") return;
 
-    const visibleCtrls = nextTerm === "1" ? [niftyCtrl, niftyOptCtrl] : [spotCtrl, optCtrl];
+    const visibleCtrls = [niftyCtrl, niftyOptCtrl];
     visibleCtrls.forEach((c) => {
       c.lastKey = "";
     });
+    pushSelection(true);
 
     setTimeout(() => {
       visibleCtrls.forEach((c) => {
@@ -1354,18 +1278,10 @@
     }, 90);
   }
 
-  const btnAppRefresh = document.getElementById("btn-app-refresh");
-  if (btnAppRefresh) {
-    btnAppRefresh.addEventListener("click", () => {
-      const target = `${window.location.origin}/?terminal=${state.terminal}&_r=${Date.now()}`;
-      window.location.replace(target);
-    });
-  }
-
-  [btnTerm1, btnTerm2, btnTerm3].forEach((el) => {
+  [btnTerm1, btnTerm3].forEach((el) => {
     if (!el) return;
     el.addEventListener("click", (e) => {
-      // Allow Ctrl/Meta/Shift/Alt/middle-click to open Terminal 1, 2 & 3 side-by-side in separate tabs
+      // Allow Ctrl/Meta/Shift/Alt/middle-click to open Terminal 1 & 3 side-by-side in separate tabs
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
       e.preventDefault();
       switchTerminal(el.dataset.terminal);
@@ -1387,7 +1303,6 @@
       allChartCtrls.forEach((c) => {
         if (c.expanded) c.setExpanded(false);
       });
-      if (document.body.classList.contains("charts-only-mode")) setChartsOnlyMode(false);
     }
   });
 
@@ -1397,7 +1312,7 @@
       try {
         state.ws.send(
           JSON.stringify({
-            terminal: state.terminal,
+            terminal: "1",
             index: state.index,
             symbol: state.symbol,
             side: state.side,
@@ -1423,324 +1338,6 @@
         // Ignore transient send during reconnect
       }
     }
-  }
-
-  // Persistent row slots for flicker-free Smart Hover & Click-to-Open
-  const listEl = document.getElementById("stock-list");
-  const STOCK_VIEW_CACHE_MAX = 35;
-  let _hoverTimer = null;
-  let _hoverTargetSym = "";
-  let _keyNavTimer = null;
-
-  function buildViewCacheKey(sym, sideOverride) {
-    const s = sideOverride || state.side;
-    return [
-      s,
-      sym,
-      state.spot_tf,
-      state.opt_tf,
-      state.spot_candle_type,
-      state.opt_candle_type,
-      state.spot_indicators.join(","),
-      state.opt_indicators.join(","),
-    ].join("|");
-  }
-
-  function touchStockViewCache(key, entry) {
-    if (state.stockViewCache.has(key)) {
-      state.stockViewCache.delete(key);
-    }
-    state.stockViewCache.set(key, entry);
-    while (state.stockViewCache.size > STOCK_VIEW_CACHE_MAX) {
-      const oldestKey = state.stockViewCache.keys().next().value;
-      state.stockViewCache.delete(oldestKey);
-    }
-  }
-
-  function highlightSelectedRow(sym) {
-    const selCls = state.side === "loser" ? "selected-loser" : "selected-gainer";
-    Array.from(listEl.children).forEach((el) => {
-      const match = el.dataset.symbol === sym;
-      el.classList.toggle("selected-gainer", match && state.side !== "loser");
-      el.classList.toggle("selected-loser", match && state.side === "loser");
-      if (match) el.classList.add(selCls);
-      if (el.dataset.rowSig) {
-        el.dataset.rowSig = "";
-      }
-    });
-  }
-
-  function applySpotView(mode, sp) {
-    if (!sp || !sp.chart) return;
-    const sign = sp.pct >= 0 ? "+" : "";
-    const cls = sp.pct >= 0 ? "pos" : "neg";
-    document.getElementById("spot-subtitle").innerHTML =
-      `${sp.symbol} Spot &#8377;${fmtINR(sp.ltp)} <span class="${cls}">${sign}${Number(sp.pct).toFixed(2)}%</span> (${sp.timeframe})`;
-    spotCtrl.render(`${mode}|${sp.symbol}`, sp.timeframe, sp.candle_type, sp.chart, sp.strategy || null);
-
-    const sBadge = document.getElementById("spot-strategy-badge");
-    const st = sp.strategy;
-    if (sBadge && st && st.first_date) {
-      sBadge.classList.remove("hidden");
-      const matched = Boolean(st.matched);
-      const stars = Number(st.stars !== undefined ? st.stars : (matched ? 1 : 0));
-      const isDouble = matched && stars >= 2;
-      sBadge.className = isDouble ? "strategy-pill matched double-matched" : `strategy-pill ${matched ? "matched" : "unmatched"}`;
-      const priceMetric = st.side === "loser"
-        ? `H:${fmtINR(st.first_high)}/EMA:${fmtINR(st.first_ema9)}`
-        : `L:${fmtINR(st.first_low)}/EMA:${fmtINR(st.first_ema9)}`;
-      const colTag = st.candle_color === "green" ? "Green" : (st.candle_color === "red" ? "Red" : "Flat");
-      const oiRule = st.side === "loser" ? "Call OI > Put OI" : "Put OI > Call OI";
-      sBadge.textContent = isDouble
-        ? `★★ 9:15 + OI MATCH (${colTag}) • ${priceMetric} • Vol ${fmtVol(st.first_volume)} > ${fmtVol(st.prev_day_max_volume)} • ${oiRule}`
-        : (matched
-            ? `★ 9:15 MATCH (${colTag}) • ${priceMetric} • Vol ${fmtVol(st.first_volume)} > ${fmtVol(st.prev_day_max_volume)}`
-            : `9:15 EMA+Vol: No (${colTag}) • ${priceMetric} • Vol ${fmtVol(st.first_volume)}/${fmtVol(st.prev_day_max_volume)}`);
-      sBadge.dataset.firstTime = matched && st.first_time ? String(st.first_time) : "";
-      sBadge.title = matched ? "Click to jump to the 09:15 entry candle on chart" : `${st.first_date} check against ${st.prev_day_date} Max Vol`;
-    } else if (sBadge && st && st.waiting_919) {
-      sBadge.classList.remove("hidden");
-      sBadge.className = "strategy-pill unmatched";
-      sBadge.textContent = "9:15 ★ Strategy: Auto-runs at 09:19 IST";
-      sBadge.dataset.firstTime = "";
-      sBadge.title = "Armed: 09:15 candle will be scanned automatically at 09:19:00 IST";
-    } else if (sBadge) {
-      sBadge.classList.add("hidden");
-    }
-  }
-
-  function applyOptView(mode, opt) {
-    if (!opt) return;
-    const isPut = opt.option_type === "PE";
-    document.getElementById("atm-opt-title").textContent = isPut
-      ? `Stock ATM Put (PE)`
-      : `Stock ATM Call (CE)`;
-    document.getElementById("pill-rule-ce").className = `rule-pill ${!isPut ? "active-ce" : ""}`;
-    document.getElementById("pill-rule-pe").className = `rule-pill ${isPut ? "active-pe" : ""}`;
-
-    if (opt.has_data === false) {
-      document.getElementById("atm-opt-subtitle").textContent = `${opt.symbol} — No Data`;
-      optCtrl.showNoData();
-    } else {
-      optCtrl.hideNoData();
-      const sign = opt.pct >= 0 ? "+" : "";
-      const cls = opt.pct >= 0 ? "pos" : "neg";
-      document.getElementById("atm-opt-subtitle").innerHTML =
-        `${opt.contract_name} &#8377;${fmtINR(opt.ltp)} <span class="${cls}">(${sign}${Number(opt.pct).toFixed(2)}%)</span> (${opt.timeframe})`;
-      if (opt.chart && opt.chart.candles && opt.chart.candles.length > 0) {
-        optCtrl.render(`${mode}|${opt.symbol}_${opt.option_type}`, opt.timeframe, opt.candle_type, opt.chart);
-      }
-    }
-  }
-
-  function renderCachedStockView(sym) {
-    const key = buildViewCacheKey(sym);
-    const cached = state.stockViewCache.get(key);
-    if (!cached) return false;
-    touchStockViewCache(key, cached);
-    if (cached.spot) applySpotView(cached.mode || "LIVE", cached.spot);
-    if (cached.opt) applyOptView(cached.mode || "LIVE", cached.opt);
-    if (cached.oc) {
-      renderSimpleOptionChain(cached.oc, "--", "stock-oc-subtitle", "stock-oc-body", "stock-oc-sum");
-    }
-    return true;
-  }
-
-  function selectStock(sym, pushNow = true) {
-    clearTimeout(_hoverTimer);
-    _hoverTimer = null;
-    _hoverTargetSym = "";
-    if (!sym || sym === state.symbol) return;
-    state.symbol = sym;
-    highlightSelectedRow(sym);
-    const hit = renderCachedStockView(sym);
-    if (!hit) {
-      const subEl = document.getElementById("spot-subtitle");
-      if (subEl) subEl.textContent = `${sym} Spot — Loading...`;
-    }
-    if (pushNow) pushSelection(true);
-  }
-
-  function cancelHoverTimer() {
-    clearTimeout(_hoverTimer);
-    _hoverTimer = null;
-    _hoverTargetSym = "";
-  }
-
-  listEl.addEventListener("pointerleave", cancelHoverTimer);
-
-  function ensureStockSlots(count) {
-    while (listEl.children.length < count) {
-      const rowEl = document.createElement("div");
-      rowEl.className = "stock-row";
-      rowEl.innerHTML = `
-        <span class="stock-rank"></span>
-        <span class="stock-sym-wrap"><span class="stock-sym"></span><span class="stock-star hidden" title="★ 9:15 EMA+Vol Strategy Match">&#9733;</span></span>
-        <span class="stock-ltp"></span>
-        <span class="stock-chg"></span>
-        <span class="stock-pct"></span>
-      `;
-      rowEl.addEventListener("pointerenter", (e) => {
-        if (!state.hoverOpen || e.pointerType === "touch") return;
-        const sym = rowEl.dataset.symbol;
-        if (!sym || sym === state.symbol) return;
-        clearTimeout(_hoverTimer);
-        _hoverTargetSym = sym;
-        _hoverTimer = setTimeout(() => {
-          _hoverTimer = null;
-          if (state.hoverOpen && _hoverTargetSym === sym && sym !== state.symbol) {
-            selectStock(sym, true);
-          }
-        }, 95);
-      });
-      rowEl.addEventListener("pointerleave", () => {
-        if (_hoverTargetSym === rowEl.dataset.symbol) cancelHoverTimer();
-      });
-      rowEl.addEventListener("click", () => {
-        const sym = rowEl.dataset.symbol;
-        if (!sym) return;
-        cancelHoverTimer();
-        if (sym === state.symbol) return;
-        selectStock(sym, true);
-      });
-      listEl.appendChild(rowEl);
-    }
-    while (listEl.children.length > count) {
-      listEl.removeChild(listEl.lastElementChild);
-    }
-  }
-
-  listEl.addEventListener("keydown", (e) => {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-    e.preventDefault();
-    cancelHoverTimer();
-    const items = Array.from(listEl.children);
-    const curIdx = items.findIndex((el) => el.dataset.symbol === state.symbol);
-    const nextIdx = e.key === "ArrowDown"
-      ? Math.min(items.length - 1, curIdx + 1)
-      : Math.max(0, curIdx - 1);
-    const nextSym = items[nextIdx]?.dataset.symbol;
-    if (nextSym && nextSym !== state.symbol) {
-      selectStock(nextSym, false);
-      clearTimeout(_keyNavTimer);
-      _keyNavTimer = setTimeout(() => pushSelection(true), 80);
-    }
-  });
-
-  function renderT2StockList(selectedSymbol) {
-    const tabG = document.getElementById("tab-gainer");
-    const tabL = document.getElementById("tab-loser");
-    if (tabG) tabG.classList.toggle("active", state.side === "gainer");
-    if (tabL) tabL.classList.toggle("active", state.side === "loser");
-
-    const fmtTabMeta = (base, meta) => {
-      if (!meta) return base;
-      const parts = [];
-      if (meta.double_stars > 0) parts.push(`★★${meta.double_stars}`);
-      if (meta.single_stars > 0) parts.push(`★${meta.single_stars}`);
-      return parts.length > 0 ? `${base} (${meta.total} • ${parts.join(" ")})` : `${base} (${meta.total})`;
-    };
-    if (tabG && state.lastGainerMeta) {
-      const gTxt = fmtTabMeta("ALL GAINER", state.lastGainerMeta);
-      if (tabG.textContent !== gTxt) tabG.textContent = gTxt;
-    }
-    if (tabL && state.lastLoserMeta) {
-      const lTxt = fmtTabMeta("ALL LOSER", state.lastLoserMeta);
-      if (tabL.textContent !== lTxt) tabL.textContent = lTxt;
-    }
-    const colPctEl = document.getElementById("col-pct-label");
-    if (colPctEl) colPctEl.textContent = state.side === "loser" ? "% loss" : "% gain";
-
-    const allRows = state.lastActiveRows || [];
-    const rows = state.starFilter
-      ? allRows.filter((r) => Number(r.stars !== undefined ? r.stars : (r.star ? 1 : 0)) >= 1)
-      : allRows;
-
-    ensureStockSlots(rows.length);
-    rows.forEach((r, idx) => {
-      const rowEl = listEl.children[idx];
-      const isSelected = r.symbol === selectedSymbol;
-      const stars = Number(r.stars !== undefined ? r.stars : (r.star ? 1 : 0));
-      const isDouble = stars >= 2;
-      const isStar = stars >= 1;
-      const stratKey = `${state.side}|${r.symbol}`;
-      if (r.strategy) state.strategyCache.set(stratKey, r.strategy);
-      const st = r.strategy || state.strategyCache.get(stratKey) || null;
-      const stSig = st ? `${st.first_date || ""}|${st.oi_confirmed ? 1 : 0}|${st.waiting_919 ? 1 : 0}` : "";
-      const rowSig = `${r.rank}|${r.symbol}|${r.ltp}|${r.change}|${r.pct}|${isSelected}|${state.side}|${stars}|${stSig}`;
-      if (rowEl.dataset.rowSig === rowSig) return;
-      rowEl.dataset.rowSig = rowSig;
-      rowEl.dataset.symbol = r.symbol;
-      rowEl.className = "stock-row";
-      if (isDouble) rowEl.classList.add("double-star-matched");
-      else if (isStar) rowEl.classList.add("star-matched");
-      if (isSelected) {
-        rowEl.classList.add(state.side === "loser" ? "selected-loser" : "selected-gainer");
-      }
-      const chgVal = Number(r.change || 0);
-      const cls = chgVal >= 0 ? "pos" : "neg";
-      const sign = chgVal >= 0 ? "+" : "-";
-      const absChg = fmtINR(Math.abs(chgVal));
-      rowEl.querySelector(".stock-rank").textContent = r.rank;
-      rowEl.querySelector(".stock-sym").textContent = r.symbol;
-      const starEl = rowEl.querySelector(".stock-star");
-      if (starEl) {
-        starEl.classList.toggle("hidden", !isStar);
-        starEl.classList.toggle("stock-star-double", isDouble);
-        starEl.textContent = isDouble ? "★★" : "★";
-        starEl.title = isDouble
-          ? "★★ 9:15 Strategy + Option Chain 3-OTM OI Confirmed"
-          : "★ 9:15 EMA+Vol Strategy Match";
-      }
-      if (st && st.first_date) {
-        const colTag = st.candle_color === "green" ? "Green" : (st.candle_color === "red" ? "Red" : "Flat");
-        const prefix = isDouble ? "★★ 9:15 + OPT OI MATCH" : (isStar ? "★ 9:15 MATCH" : "No match");
-        const oiNote = isStar && st.has_fno && (st.call_otm3_oi_sum > 0 || st.put_otm3_oi_sum > 0)
-          ? ` | Opt 3-OTM OI: Put ${(Number(st.put_otm3_oi_sum) / 100000).toFixed(2)}L vs Call ${(Number(st.call_otm3_oi_sum) / 100000).toFixed(2)}L`
-          : "";
-        rowEl.title = `${prefix} • ${st.first_date} (${colTag}): Low ₹${fmtINR(st.first_low)} / High ₹${fmtINR(st.first_high)} vs 9EMA ₹${fmtINR(st.first_ema9)} | Vol ${fmtVol(st.first_volume)} vs PrevMax ${fmtVol(st.prev_day_max_volume)}${oiNote}`;
-      } else if (st && st.waiting_919) {
-        rowEl.title = "9:15 ★ Strategy auto-runs at 09:19 IST";
-      } else {
-        rowEl.title = "";
-      }
-      rowEl.querySelector(".stock-ltp").textContent = fmtINR(r.ltp);
-      const chgEl = rowEl.querySelector(".stock-chg");
-      chgEl.className = `stock-chg ${cls}`;
-      chgEl.textContent = `${sign}₹${absChg}`;
-      const pctEl = rowEl.querySelector(".stock-pct");
-      pctEl.className = `stock-pct ${cls}`;
-      pctEl.textContent = `${r.pct >= 0 ? "+" : ""}${Number(r.pct).toFixed(2)}%`;
-    });
-  }
-
-  const hoverToggleBtn = document.getElementById("btn-hover-toggle");
-  function syncHoverToggleUi() {
-    if (!hoverToggleBtn) return;
-    hoverToggleBtn.classList.toggle("active", state.hoverOpen);
-    hoverToggleBtn.title = state.hoverOpen
-      ? "Hover-to-Open ON: Move arrow over stock to open (click to lock)"
-      : "Hover-to-Open OFF: Click stock to open (click to enable hover)";
-  }
-  if (hoverToggleBtn) {
-    syncHoverToggleUi();
-    hoverToggleBtn.addEventListener("click", () => {
-      state.hoverOpen = !state.hoverOpen;
-      if (!state.hoverOpen) cancelHoverTimer();
-      try {
-        window.localStorage.setItem("twr_hover_open", state.hoverOpen ? "1" : "0");
-      } catch {}
-      syncHoverToggleUi();
-    });
-  }
-
-  const starFilterBtn = document.getElementById("btn-star-filter");
-  if (starFilterBtn) {
-    starFilterBtn.addEventListener("click", () => {
-      state.starFilter = !state.starFilter;
-      starFilterBtn.classList.toggle("active", state.starFilter);
-      renderT2StockList(state.lastSnapshot?.selected_symbol || state.symbol);
-    });
   }
 
   /** Render 4-column Option Chain (Type, Strike, LTP, OI) in-place with diff check for zero lag. */
@@ -1861,12 +1458,13 @@
       const pCe = document.getElementById("pill-nifty-ce");
       const pPe = document.getElementById("pill-nifty-pe");
       const subEl = document.getElementById("nifty-opt-subtitle");
-      if (tEl) tEl.textContent = isPut ? "Nifty ATM Put (PE)" : "Nifty ATM Call (CE)";
+      if (tEl) tEl.textContent = isPut ? "Nifty ITM Put (PE)" : "Nifty ITM Call (CE)";
       if (pCe) pCe.className = `rule-pill ${!isPut ? "active-ce" : ""}`;
       if (pPe) pPe.className = `rule-pill ${isPut ? "active-pe" : ""}`;
       if (nOpt.has_data === false) {
-        if (subEl) subEl.textContent = "NIFTY ATM Option — No Data";
+        if (subEl) subEl.textContent = "NIFTY ITM Option — No Data";
         niftyOptCtrl.showNoData();
+        if (niftyOptSignalOverlay) niftyOptSignalOverlay.setSignals(null);
       } else {
         niftyOptCtrl.hideNoData();
         const sign = Number(nOpt.pct || 0) >= 0 ? "+" : "";
@@ -1888,92 +1486,12 @@
         if (nOpt.chart && nOpt.chart.candles && nOpt.chart.candles.length > 0) {
           niftyOptCtrl.render(`${snap.mode}|NIFTY_${nOpt.strike}_${nOpt.option_type}`, nOpt.timeframe, nOpt.candle_type, nOpt.chart);
         }
-      }
-    }
-
-    // Terminal 2: 2. Searchable All-Indices Bar
-    if (snap.available_indices_meta && snap.available_indices_meta.length > 0 && state.indicesMeta.length === 0) {
-      state.indicesMeta = snap.available_indices_meta;
-      renderIndexDropdown(idxSearchInput.value);
-    } else if (snap.available_indices && state.indicesMeta.length === 0) {
-      state.indicesMeta = snap.available_indices.map((name) => ({ name, category: "Index", count: "" }));
-      renderIndexDropdown(idxSearchInput.value);
-    }
-    const activeMeta = state.indicesMeta.find((x) => x.name === snap.selected_index);
-    document.getElementById("active-index-name").textContent = snap.selected_index || state.index;
-    document.getElementById("active-index-count").textContent = activeMeta && activeMeta.count ? `(${activeMeta.count} stocks)` : "";
-
-    const scanPill = document.getElementById("scan-progress-pill");
-    if (scanPill && snap.scan_progress) {
-      const sc = Number(snap.scan_progress.scanned || 0);
-      const tot = Number(snap.scan_progress.total || 0);
-      if (tot > 0 && sc < tot) {
-        const txt = `Scan ${sc}/${tot}`;
-        if (scanPill.textContent !== txt) scanPill.textContent = txt;
-        scanPill.classList.remove("hidden");
-      } else {
-        scanPill.classList.add("hidden");
-      }
-    }
-
-    // 3. Left Sidebar All Gainer & Loser (supports ultra-slim active_side_rows + HTTP full format)
-    const countStars = (list) => {
-      let d = 0, s = 0;
-      list.forEach((x) => {
-        const st = Number(x.stars !== undefined ? x.stars : (x.star ? 1 : 0));
-        if (st >= 2) d++;
-        else if (st === 1) s++;
-      });
-      return { total: list.length, double_stars: d, single_stars: s };
-    };
-    if (snap.gainers_meta) state.lastGainerMeta = snap.gainers_meta;
-    if (snap.losers_meta) state.lastLoserMeta = snap.losers_meta;
-
-    if (Array.isArray(snap.active_side_rows)) {
-      state.lastActiveRows = snap.active_side_rows;
-      renderT2StockList(snap.selected_symbol);
-    } else if (Array.isArray(snap.gainers) && Array.isArray(snap.losers)) {
-      state.lastGainerMeta = countStars(snap.gainers);
-      state.lastLoserMeta = countStars(snap.losers);
-      state.lastActiveRows = state.side === "loser" ? snap.losers : snap.gainers;
-      renderT2StockList(snap.selected_symbol);
-    }
-
-    // 4. Left Big Chart: Stock Spot Price (+ 9:15 EMA+Vol Strategy Badge & Marker)
-    const sp = snap.stock_spot;
-    const viewSym = (sp && sp.symbol) || snap.selected_symbol || "";
-    const viewKey = viewSym ? buildViewCacheKey(viewSym, snap.side || state.side) : "";
-    let cachedEntry = viewKey ? (state.stockViewCache.get(viewKey) || { mode: snap.mode }) : null;
-    if (sp && sp.chart) {
-      applySpotView(snap.mode, sp);
-      if (cachedEntry && Array.isArray(sp.chart.candles) && sp.chart.candles.length > 5 && !sp.chart.is_delta) {
-        cachedEntry.mode = snap.mode;
-        cachedEntry.spot = sp;
-      }
-    }
-
-    // 5. Right Big Chart: Dynamic ATM Call / Put
-    const opt = snap.stock_atm_option;
-    if (opt) {
-      applyOptView(snap.mode, opt);
-      if (cachedEntry && (!opt.symbol || opt.symbol === viewSym)) {
-        if (opt.has_data === false || (opt.chart && Array.isArray(opt.chart.candles) && opt.chart.candles.length > 5 && !opt.chart.is_delta)) {
-          cachedEntry.mode = snap.mode;
-          cachedEntry.opt = opt;
+        if (nOpt.signals && niftyOptSignalOverlay) {
+          niftyOptSignalOverlay.setSignals(nOpt.signals);
+        } else if (nOpt.signals_unchanged && niftyOptSignalOverlay) {
+          niftyOptSignalOverlay.scheduleRedraw();
         }
       }
-    }
-
-    // 6. Terminal 2 Bottom: Stock Option Chain
-    if (snap.stock_option_chain) {
-      renderSimpleOptionChain(snap.stock_option_chain, "--", "stock-oc-subtitle", "stock-oc-body", "stock-oc-sum");
-      if (cachedEntry && (!snap.stock_option_chain.symbol || snap.stock_option_chain.symbol === viewSym)) {
-        cachedEntry.oc = snap.stock_option_chain;
-      }
-    }
-
-    if (viewKey && cachedEntry && (cachedEntry.spot || cachedEntry.opt || cachedEntry.oc)) {
-      touchStockViewCache(viewKey, cachedEntry);
     }
   }
 
@@ -1984,158 +1502,15 @@
       document.querySelectorAll(".oi-unit-btn").forEach((b) => {
         b.classList.toggle("active", b.dataset.unit === state.oi_unit);
       });
-      if (state.lastSnapshot?.stock_option_chain) {
-        renderSimpleOptionChain(state.lastSnapshot.stock_option_chain, "--", "stock-oc-subtitle", "stock-oc-body", "stock-oc-sum");
-      }
       if (state.lastSnapshot?.nifty_option_chain) {
         renderSimpleOptionChain(state.lastSnapshot.nifty_option_chain, "NIFTY", "nifty-oc-subtitle", "nifty-oc-body", "nifty-oc-sum");
       }
     });
   });
 
-  // Searchable All-Indices Dropdown Controller
-  const idxSearchWrap = document.getElementById("index-search-wrap");
-  const idxSearchInput = document.getElementById("index-search-input");
-  const idxClearBtn = document.getElementById("index-clear-btn");
-  const idxDropBtn = document.getElementById("index-dropdown-btn");
-  const idxDropdown = document.getElementById("index-dropdown");
-  let idxHighlight = 0;
-
-  function selectIndex(idxName) {
-    state.index = idxName;
-    state.symbol = "";
-    idxSearchInput.value = "";
-    idxClearBtn.classList.add("hidden");
-    idxDropdown.classList.add("hidden");
-    pushSelection(true);
-  }
-
-  function renderIndexDropdown(queryText = "") {
-    const q = (queryText || "").trim().toLowerCase();
-    const matches = state.indicesMeta.filter(
-      (item) =>
-        !q ||
-        item.name.toLowerCase().includes(q) ||
-        (item.category || "").toLowerCase().includes(q)
-    );
-    idxDropdown.innerHTML = "";
-    if (matches.length === 0) {
-      const emptyEl = document.createElement("div");
-      emptyEl.className = "index-empty";
-      emptyEl.textContent = `No matching index found for "${queryText}"`;
-      idxDropdown.appendChild(emptyEl);
-      return;
-    }
-    idxHighlight = Math.max(0, Math.min(idxHighlight, matches.length - 1));
-    matches.forEach((item, i) => {
-      const opt = document.createElement("div");
-      opt.className = "index-option";
-      if (item.name === state.index) opt.classList.add("selected");
-      if (i === idxHighlight && item.name !== state.index) opt.classList.add("highlighted");
-      opt.dataset.index = item.name;
-      const nameSpan = document.createElement("span");
-      nameSpan.textContent = item.name || "";
-      const metaSpan = document.createElement("span");
-      metaSpan.className = "index-option-meta";
-      const badgeSpan = document.createElement("span");
-      badgeSpan.className = "index-cat-badge";
-      badgeSpan.textContent = item.category || "Index";
-      const countSpan = document.createElement("span");
-      countSpan.textContent = item.count ? `${item.count} stocks` : "";
-      metaSpan.appendChild(badgeSpan);
-      metaSpan.appendChild(countSpan);
-      opt.appendChild(nameSpan);
-      opt.appendChild(metaSpan);
-      opt.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        selectIndex(item.name);
-      });
-      idxDropdown.appendChild(opt);
-    });
-  }
-
-  function openIndexDropdown() {
-    idxHighlight = 0;
-    renderIndexDropdown(idxSearchInput.value);
-    idxDropdown.classList.remove("hidden");
-  }
-
-  idxSearchInput.addEventListener("focus", openIndexDropdown);
-  idxSearchInput.addEventListener("click", openIndexDropdown);
-  idxSearchInput.addEventListener("input", () => {
-    idxClearBtn.classList.toggle("hidden", idxSearchInput.value.length === 0);
-    idxHighlight = 0;
-    renderIndexDropdown(idxSearchInput.value);
-    idxDropdown.classList.remove("hidden");
-  });
-
-  idxSearchInput.addEventListener("keydown", (e) => {
-    const items = Array.from(idxDropdown.querySelectorAll(".index-option"));
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      if (idxDropdown.classList.contains("hidden")) openIndexDropdown();
-      else if (items.length > 0) {
-        idxHighlight = (idxHighlight + 1) % items.length;
-        renderIndexDropdown(idxSearchInput.value);
-      }
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      if (items.length > 0) {
-        idxHighlight = (idxHighlight - 1 + items.length) % items.length;
-        renderIndexDropdown(idxSearchInput.value);
-      }
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      if (items.length > 0) {
-        const chosen = items[idxHighlight] || items[0];
-        if (chosen?.dataset.index) selectIndex(chosen.dataset.index);
-      }
-    } else if (e.key === "Escape") {
-      idxDropdown.classList.add("hidden");
-    }
-  });
-
-  idxClearBtn.addEventListener("click", () => {
-    idxSearchInput.value = "";
-    idxClearBtn.classList.add("hidden");
-    openIndexDropdown();
-    idxSearchInput.focus();
-  });
-
-  idxDropBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (idxDropdown.classList.contains("hidden")) {
-      openIndexDropdown();
-      idxSearchInput.focus();
-    } else {
-      idxDropdown.classList.add("hidden");
-    }
-  });
-
-  document.addEventListener("click", (e) => {
-    if (!idxSearchWrap.contains(e.target)) {
-      idxDropdown.classList.add("hidden");
-    }
-  });
-
-  document.getElementById("tab-gainer").addEventListener("click", () => {
-    cancelHoverTimer();
-    clearTimeout(_keyNavTimer);
-    state.side = "gainer";
-    state.symbol = "";
-    pushSelection(true);
-  });
-  document.getElementById("tab-loser").addEventListener("click", () => {
-    cancelHoverTimer();
-    clearTimeout(_keyNavTimer);
-    state.side = "loser";
-    state.symbol = "";
-    pushSelection(true);
-  });
-
   function buildQueryParams() {
     return new URLSearchParams({
-      terminal: state.terminal,
+      terminal: "1",
       index: state.index,
       symbol: state.symbol,
       side: state.side,
@@ -2165,9 +1540,7 @@
     // Render full history frames immediately so delta frames can never overwrite them in same tick
     const hasFullChart =
       (snap.nifty_index?.chart && !snap.nifty_index.chart.is_delta) ||
-      (snap.stock_spot?.chart && !snap.stock_spot.chart.is_delta) ||
-      (snap.nifty_atm_option?.chart && !snap.nifty_atm_option.chart.is_delta) ||
-      (snap.stock_atm_option?.chart && !snap.stock_atm_option.chart.is_delta);
+      (snap.nifty_atm_option?.chart && !snap.nifty_atm_option.chart.is_delta);
     if (hasFullChart) {
       if (_renderRaf !== null) {
         cancelAnimationFrame(_renderRaf);

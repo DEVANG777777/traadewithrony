@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import csv
 import io
-import math
 import sqlite3
 import threading
 import time
@@ -29,73 +28,30 @@ PAPER_DB_PATH = LIVE_PAPER_DB_PATH
 DEFAULT_ACCOUNTS: List[Dict[str, Any]] = [
     {
         "account_id": "nifty_signal",
-        "label": "Strategy A — T1 Nifty Signal",
-        "short_label": "T1 Nifty",
-        "description": "9-EMA Cross + Vol (> prev 2) + RSI(14) + 3-OTM OI (1:2 RR)",
+        "label": "Strategy A — T1 Nifty ITM Option",
+        "short_label": "T1 Nifty ITM",
+        "description": "9-EMA + Vol + 3-OTM OI • ITM Option (1 Lot=65) • SL Option Candle Low • 1:1.5 RR • Multi-Trade",
         "enabled": 1,
         "trade_mode": "option",  # spot | option | both
-        "starting_capital": 100000.0,
+        "starting_capital": 50000.0,
         "per_trade_capital": 25000.0,
         "option_lots": 1,
         "sl_pct": 15.0,
-        "target_pct": 30.0,
+        "target_pct": 22.5,
         "spot_sl_pct": 0.35,
-        "spot_target_pct": 0.70,
-        "max_open_trades": 1,
+        "spot_target_pct": 0.53,
+        "max_open_trades": 10,
         "daily_loss_limit": 5000.0,
         "entry_cutoff_time": "15:00",
         "auto_square_off_time": "15:15",
         "include_charges": 1,
-        "slippage_pct": 0.10,
-        "trailing_sl": 1,
-    },
-    {
-        "account_id": "stock_star",
-        "label": "Strategy B — T2 Stock ★",
-        "short_label": "Stock ★",
-        "description": "9:15 candle Low/High vs 9 EMA + Volume > Prev Day Max Vol",
-        "enabled": 1,
-        "trade_mode": "spot",  # spot | option | both
-        "starting_capital": 100000.0,
-        "per_trade_capital": 20000.0,
-        "option_lots": 1,
-        "sl_pct": 15.0,
-        "target_pct": 30.0,
-        "spot_sl_pct": 0.50,
-        "spot_target_pct": 1.00,
-        "max_open_trades": 3,
-        "daily_loss_limit": 3000.0,
-        "entry_cutoff_time": "10:30",
-        "auto_square_off_time": "15:15",
-        "include_charges": 1,
-        "slippage_pct": 0.10,
-        "trailing_sl": 1,
-    },
-    {
-        "account_id": "stock_dstar",
-        "label": "Strategy C — T2 Stock ★★",
-        "short_label": "Stock ★★",
-        "description": "9:15 ★ Strategy + Option Chain 3-OTM OI Confirmation",
-        "enabled": 1,
-        "trade_mode": "spot",  # spot | option | both
-        "starting_capital": 100000.0,
-        "per_trade_capital": 20000.0,
-        "option_lots": 1,
-        "sl_pct": 15.0,
-        "target_pct": 30.0,
-        "spot_sl_pct": 0.50,
-        "spot_target_pct": 1.00,
-        "max_open_trades": 3,
-        "daily_loss_limit": 3000.0,
-        "entry_cutoff_time": "10:30",
-        "auto_square_off_time": "15:15",
-        "include_charges": 1,
-        "slippage_pct": 0.10,
-        "trailing_sl": 1,
+        "slippage_pct": 0.0,
     },
 ]
 
 _ACCOUNT_ORDER = [a["account_id"] for a in DEFAULT_ACCOUNTS]
+_ACTIVE_SQL_PLACEHOLDERS = ",".join("?" for _ in _ACCOUNT_ORDER)
+_ACTIVE_SQL_PARAMS = tuple(_ACCOUNT_ORDER)
 
 
 def _now_ist() -> datetime:
@@ -151,8 +107,6 @@ class PaperTradingEngine:
         self.db_mode = "simulation" if str(db_mode).lower() == "simulation" else "live"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._last_step_ts: float = 0.0
-        self._last_stale_log_ts: float = 0.0
-        self._skip_logged_keys: set[str] = set()
         self._init_db()
 
     @contextmanager
@@ -188,8 +142,7 @@ class PaperTradingEngine:
                     entry_cutoff_time TEXT NOT NULL DEFAULT '10:30',
                     auto_square_off_time TEXT NOT NULL DEFAULT '15:15',
                     include_charges INTEGER NOT NULL DEFAULT 1,
-                    slippage_pct REAL NOT NULL DEFAULT 0.05,
-                    trailing_sl INTEGER NOT NULL DEFAULT 0,
+                    slippage_pct REAL NOT NULL DEFAULT 0.10,
                     kill_switched_date TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT ''
                 );
@@ -217,11 +170,7 @@ class PaperTradingEngine:
                     capital_used REAL NOT NULL DEFAULT 0.0,
                     signal_reason TEXT NOT NULL DEFAULT '',
                     signal_key TEXT NOT NULL DEFAULT '',
-                    mode TEXT NOT NULL DEFAULT 'simulation',
-                    spot_entry REAL NOT NULL DEFAULT 0.0,
-                    sl_spot REAL NOT NULL DEFAULT 0.0,
-                    target_spot REAL NOT NULL DEFAULT 0.0,
-                    spot_dir TEXT NOT NULL DEFAULT ''
+                    mode TEXT NOT NULL DEFAULT 'simulation'
                 );
 
                 CREATE TABLE IF NOT EXISTS paper_trades (
@@ -275,19 +224,8 @@ class PaperTradingEngine:
             )
             cols = {r["name"] for r in con.execute("PRAGMA table_info(paper_accounts)").fetchall()}
             if "entry_cutoff_time" not in cols:
-                con.execute("ALTER TABLE paper_accounts ADD COLUMN entry_cutoff_time TEXT NOT NULL DEFAULT '13:30'")
-            if "trailing_sl" not in cols:
-                con.execute("ALTER TABLE paper_accounts ADD COLUMN trailing_sl INTEGER NOT NULL DEFAULT 0")
-                con.execute("UPDATE paper_accounts SET trailing_sl = 1 WHERE account_id = 'nifty_signal'")
-            pcols = {r["name"] for r in con.execute("PRAGMA table_info(paper_positions)").fetchall()}
-            for cname, cdef in (
-                ("spot_entry", "REAL NOT NULL DEFAULT 0.0"),
-                ("sl_spot", "REAL NOT NULL DEFAULT 0.0"),
-                ("target_spot", "REAL NOT NULL DEFAULT 0.0"),
-                ("spot_dir", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if cname not in pcols:
-                    con.execute(f"ALTER TABLE paper_positions ADD COLUMN {cname} {cdef}")
+                con.execute("ALTER TABLE paper_accounts ADD COLUMN entry_cutoff_time TEXT NOT NULL DEFAULT '10:30'")
+                con.execute("UPDATE paper_accounts SET entry_cutoff_time = '15:00' WHERE account_id = 'nifty_signal'")
             now_s = _fmt_ts(_now_ist())
             for acc in DEFAULT_ACCOUNTS:
                 con.execute(
@@ -297,8 +235,8 @@ class PaperTradingEngine:
                         starting_capital, cash_balance, per_trade_capital, option_lots,
                         sl_pct, target_pct, spot_sl_pct, spot_target_pct,
                         max_open_trades, daily_loss_limit, entry_cutoff_time, auto_square_off_time,
-                        include_charges, slippage_pct, trailing_sl, kill_switched_date, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
+                        include_charges, slippage_pct, kill_switched_date, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
                     """,
                     (
                         acc["account_id"], acc["label"], acc["short_label"], acc["description"],
@@ -306,28 +244,23 @@ class PaperTradingEngine:
                         acc["per_trade_capital"], acc["option_lots"], acc["sl_pct"], acc["target_pct"],
                         acc["spot_sl_pct"], acc["spot_target_pct"], acc["max_open_trades"],
                         acc["daily_loss_limit"], acc["entry_cutoff_time"], acc["auto_square_off_time"],
-                        acc["include_charges"], acc["slippage_pct"], acc["trailing_sl"], now_s,
+                        acc["include_charges"], acc["slippage_pct"], now_s,
                     ),
                 )
-            # One-time migration: restore original Strategy A/B/C & pause PDH accounts WITHOUT overwriting user toggles on future restarts
-            cur_mig = con.execute(
-                """
-                UPDATE paper_accounts SET
-                    label = ?, short_label = ?, description = ?, trailing_sl = 1, entry_cutoff_time = '15:00'
-                WHERE account_id = 'nifty_signal' AND description LIKE '%41d PF 1.53%'
-                """,
-                (
-                    "Strategy A — T1 Nifty Signal",
-                    "T1 Nifty",
-                    "9-EMA Cross + Vol (> prev 2) + RSI(14) + 3-OTM OI (1:2 RR)",
-                ),
+            con.execute(
+                f"UPDATE paper_accounts SET enabled = 0 WHERE account_id NOT IN ({_ACTIVE_SQL_PLACEHOLDERS})",
+                _ACTIVE_SQL_PARAMS,
             )
-            pdh_active = con.execute(
-                "SELECT COUNT(*) AS c FROM paper_accounts WHERE account_id IN ('nifty_pdh_50', 'nifty_pdh_75') AND enabled = 1"
-            ).fetchone()["c"]
-            if cur_mig.rowcount > 0 or int(pdh_active) > 0:
-                con.execute("UPDATE paper_accounts SET enabled = 1, trailing_sl = 1 WHERE account_id IN ('stock_star', 'stock_dstar')")
-                con.execute("UPDATE paper_accounts SET enabled = 0 WHERE account_id IN ('nifty_pdh_50', 'nifty_pdh_75')")
+            con.execute(
+                "UPDATE paper_accounts SET label = ?, short_label = ?, description = ? WHERE account_id = 'nifty_signal'",
+                (DEFAULT_ACCOUNTS[0]["label"], DEFAULT_ACCOUNTS[0]["short_label"], DEFAULT_ACCOUNTS[0]["description"]),
+            )
+            con.execute(
+                "UPDATE paper_accounts SET target_pct = 22.5 WHERE account_id = 'nifty_signal' AND sl_pct = 15.0 AND target_pct = 30.0"
+            )
+            con.execute(
+                "UPDATE paper_accounts SET max_open_trades = 10 WHERE account_id = 'nifty_signal' AND max_open_trades = 1"
+            )
             con.commit()
 
     def _log_event(self, con: sqlite3.Connection, account_id: str, event_type: str, message: str) -> None:
@@ -433,16 +366,12 @@ class PaperTradingEngine:
         now_dt: datetime,
         override_sl: Optional[float] = None,
         override_target: Optional[float] = None,
-        spot_entry: float = 0.0,
-        sl_spot: float = 0.0,
-        target_spot: float = 0.0,
-        spot_dir: str = "",
     ) -> Optional[str]:
         account_id = acc["account_id"]
         if raw_price <= 0:
             return None
 
-        # Duplicate check first (actual atomic INSERT claim runs ONLY after cooldown/max-open/kill-switch/cash pass)
+        # Duplicate guard: 1 trade per (account, day, symbol, instrument_type, signal_key)
         dup = con.execute(
             """
             SELECT 1 FROM paper_daily_entries
@@ -452,23 +381,6 @@ class PaperTradingEngine:
         ).fetchone()
         if dup:
             return None
-
-        # Anti-re-entry cooldown: wait 5 minutes (300s) after ANY exit on same (account, symbol)
-        last_exit = con.execute(
-            """
-            SELECT exit_time FROM paper_trades
-            WHERE account_id = ? AND symbol = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (account_id, symbol),
-        ).fetchone()
-        if last_exit and last_exit["exit_time"]:
-            try:
-                exit_dt = datetime.strptime(str(last_exit["exit_time"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
-                if 0 <= (now_dt - exit_dt).total_seconds() < 300.0:
-                    return None
-            except Exception:
-                pass
 
         # Max open trades guard
         open_cnt = con.execute(
@@ -519,7 +431,7 @@ class PaperTradingEngine:
                 return None
             capital_used = round(entry_price * qty, 2)
 
-        entry_charges = round(_calc_order_charges(capital_used, instrument_type, include_charges), 2)
+        entry_charges = _calc_order_charges(capital_used, instrument_type, include_charges)
         needed = round(capital_used + entry_charges, 2)
         if needed > cash_avail:
             self._log_event(
@@ -541,24 +453,16 @@ class PaperTradingEngine:
 
         if override_sl is not None and override_target is not None and override_sl > 0 and override_target > 0:
             sl_price = round(float(override_sl), 2)
-            target_price = round(float(override_target), 2)
+            if direction == "BUY" and entry_price > sl_price and slippage_pct > 0:
+                target_price = round(entry_price + 1.5 * (entry_price - sl_price), 2)
+            else:
+                target_price = round(float(override_target), 2)
         elif direction == "SELL":
             sl_price = round(entry_price * (1.0 + sl_p), 2)
             target_price = round(max(0.05, entry_price * (1.0 - tgt_p)), 2)
         else:
             sl_price = round(max(0.05, entry_price * (1.0 - sl_p)), 2)
             target_price = round(entry_price * (1.0 + tgt_p), 2)
-
-        # Atomic claim inside BEGIN IMMEDIATE transaction (after all temporary guards passed!)
-        cur = con.execute(
-            """
-            INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (account_id, trade_date, symbol, instrument_type, signal_key),
-        )
-        if cur.rowcount == 0:
-            return None
 
         con.execute(
             "UPDATE paper_accounts SET cash_balance = cash_balance - ?, updated_at = ? WHERE account_id = ?",
@@ -570,17 +474,14 @@ class PaperTradingEngine:
                 account_id, trade_date, symbol, instrument, instrument_type, direction,
                 option_type, strike, lot_size, lots, qty, entry_time, signal_price,
                 entry_price, current_ltp, sl_price, target_price, entry_charges,
-                capital_used, signal_reason, signal_key, mode,
-                spot_entry, sl_spot, target_spot, spot_dir
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                capital_used, signal_reason, signal_key, mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 account_id, trade_date, symbol, instrument, instrument_type, direction,
                 option_type, float(strike or 0.0), ls, lots, qty, _fmt_ts(now_dt),
                 round(raw_price, 2), entry_price, round(raw_price, 2), sl_price, target_price,
                 entry_charges, capital_used, signal_reason[:160], signal_key, mode,
-                round(float(spot_entry or 0.0), 2), round(float(sl_spot or 0.0), 2),
-                round(float(target_spot or 0.0), 2), str(spot_dir or ""),
             ),
         )
         con.execute(
@@ -609,127 +510,55 @@ class PaperTradingEngine:
         if mode != self.db_mode:
             return
         market_open = bool(feed.get("market_open", False))
-        feed_stale = bool(mode == "live" and feed.get("feed_stale", False))
-        allow_auto_entries = (market_open and not feed_stale) if mode == "live" else True
+        allow_auto_entries = market_open if mode == "live" else True
         now_hm = (now_dt.hour, now_dt.minute)
         quotes_eq: Dict[str, float] = feed.get("stock_ltps") or {}
         quotes_opt: Dict[str, Dict[str, Any]] = feed.get("stock_options") or {}
         nifty_spot = float(feed.get("nifty_ltp") or 0.0)
         nifty_opts: Dict[str, Dict[str, Any]] = feed.get("nifty_options") or {}
         nifty_sig: Optional[Dict[str, Any]] = feed.get("nifty_signal")
-        stock_matches: List[Dict[str, Any]] = feed.get("stock_matches") or []
 
         with self._lock, self._conn() as con:
-            con.execute("BEGIN IMMEDIATE")
             accounts = {
                 r["account_id"]: r
-                for r in con.execute("SELECT * FROM paper_accounts").fetchall()
+                for r in con.execute(
+                    f"SELECT * FROM paper_accounts WHERE account_id IN ({_ACTIVE_SQL_PLACEHOLDERS})",
+                    _ACTIVE_SQL_PARAMS,
+                ).fetchall()
             }
 
-            if feed_stale and market_open and (now_t - self._last_stale_log_ts) >= 60.0:
-                age = float(feed.get("feed_age_sec", 0.0) or 0.0)
-                if age < 9000.0:
-                    self._last_stale_log_ts = now_t
-                    self._log_event(
-                        con, "nifty_signal", "STALE_FEED",
-                        f"Live WebSocket feed stale ({age:.0f}s without ticks) — Auto-Bot entries & SL/Tgt checks paused.",
-                    )
-
             # 1. Update live LTP on all open positions & check auto-exit rules
-            open_rows = con.execute("SELECT * FROM paper_positions").fetchall()
+            open_rows = con.execute(
+                f"SELECT * FROM paper_positions WHERE account_id IN ({_ACTIVE_SQL_PLACEHOLDERS})",
+                _ACTIVE_SQL_PARAMS,
+            ).fetchall()
             for pos in open_rows:
                 acc = accounts.get(pos["account_id"])
                 if not acc:
                     continue
                 ltp = self._resolve_position_ltp(pos, nifty_spot, nifty_opts, quotes_eq, quotes_opt)
-                if ltp and ltp > 0 and not feed_stale:
+                if ltp and ltp > 0:
                     con.execute("UPDATE paper_positions SET current_ltp = ? WHERE id = ?", (round(ltp, 2), pos["id"]))
                 else:
                     ltp = float(pos["current_ltp"] or pos["entry_price"])
 
-                use_tsl = bool(acc["trailing_sl"]) if "trailing_sl" in acc.keys() else False
-                pos_sl_spot = float(pos["sl_spot"] or 0.0) if "sl_spot" in pos.keys() else 0.0
-                pos_tgt_spot = float(pos["target_spot"] or 0.0) if "target_spot" in pos.keys() else 0.0
-                pos_sp_entry = float(pos["spot_entry"] or 0.0) if "spot_entry" in pos.keys() else 0.0
-                pos_sp_dir = str(pos["spot_dir"] or "") if "spot_dir" in pos.keys() else ""
-                track_by_spot = bool(pos_sl_spot > 0 and pos_tgt_spot > 0 and nifty_spot > 0 and pos["symbol"] in ("NIFTY", "NIFTY 50"))
-
-                # Smart Breakeven Trailing Stop-Loss (ONLY when account has trailing_sl enabled and feed is fresh)
-                if use_tsl and not feed_stale:
-                    if track_by_spot:
-                        if pos_sp_dir == "LONG" and pos_sl_spot < pos_sp_entry < pos_tgt_spot:
-                            half_sp = pos_sp_entry + (pos_tgt_spot - pos_sp_entry) * 0.5
-                            if nifty_spot >= half_sp:
-                                con.execute("UPDATE paper_positions SET sl_spot = ? WHERE id = ?", (round(pos_sp_entry, 2), pos["id"]))
-                                self._log_event(
-                                    con, pos["account_id"], "TRAIL_SL",
-                                    f"Breakeven Lock (Spot): {pos['instrument']} Spot SL ₹{pos_sl_spot:.2f} → ₹{pos_sp_entry:.2f}",
-                                )
-                                pos_sl_spot = pos_sp_entry
-                        elif pos_sp_dir == "SHORT" and pos_tgt_spot < pos_sp_entry < pos_sl_spot:
-                            half_sp = pos_sp_entry - (pos_sp_entry - pos_tgt_spot) * 0.5
-                            if nifty_spot <= half_sp:
-                                con.execute("UPDATE paper_positions SET sl_spot = ? WHERE id = ?", (round(pos_sp_entry, 2), pos["id"]))
-                                self._log_event(
-                                    con, pos["account_id"], "TRAIL_SL",
-                                    f"Breakeven Lock (Spot): {pos['instrument']} Spot SL ₹{pos_sl_spot:.2f} → ₹{pos_sp_entry:.2f}",
-                                )
-                                pos_sl_spot = pos_sp_entry
-                    else:
-                        entry_p = float(pos["entry_price"])
-                        sl_p = float(pos["sl_price"])
-                        tgt_p = float(pos["target_price"])
-                        if pos["direction"] == "BUY" and sl_p < entry_p < tgt_p:
-                            if ltp >= entry_p + (tgt_p - entry_p) * 0.5:
-                                con.execute("UPDATE paper_positions SET sl_price = ? WHERE id = ?", (round(entry_p, 2), pos["id"]))
-                                self._log_event(
-                                    con, pos["account_id"], "TRAIL_SL",
-                                    f"Breakeven Lock: {pos['instrument']} SL moved ₹{sl_p:.2f} → ₹{entry_p:.2f}",
-                                )
-                                pos = con.execute("SELECT * FROM paper_positions WHERE id = ?", (pos["id"],)).fetchone()
-                        elif pos["direction"] == "SELL" and tgt_p < entry_p < sl_p:
-                            if ltp <= entry_p - (entry_p - tgt_p) * 0.5:
-                                con.execute("UPDATE paper_positions SET sl_price = ? WHERE id = ?", (round(entry_p, 2), pos["id"]))
-                                self._log_event(
-                                    con, pos["account_id"], "TRAIL_SL",
-                                    f"Breakeven Lock: {pos['instrument']} SL moved ₹{sl_p:.2f} → ₹{entry_p:.2f}",
-                                )
-                                pos = con.execute("SELECT * FROM paper_positions WHERE id = ?", (pos["id"],)).fetchone()
-
-                # Check Auto Square-Off time & SL / Target (skip SL/Target/TSL on stale frozen ticks)
+                # Check Auto Square-Off time (in live mode when market hour >= configured, or anytime on a past date)
                 sq_h, sq_m = _parse_hhmm(acc["auto_square_off_time"], (15, 15))
                 is_past_day = str(pos["trade_date"]) < trade_date
-                is_sq_time = (now_dt.hour, now_dt.minute) >= (sq_h, sq_m) and market_open and not feed_stale
+                is_sq_time = (now_dt.hour, now_dt.minute) >= (sq_h, sq_m) and market_open
                 exit_reason = ""
                 if is_past_day:
-                    exit_reason = "Missed 15:15 (Overnight)"
-                    self._log_event(
-                        con, pos["account_id"], "OVERNIGHT",
-                        f"{pos['instrument']} carried from {pos['trade_date']} (missed 15:15 exit — app closed or WS stale); closed at next available price.",
-                    )
+                    exit_reason = "EOD Auto Sq-Off"
                 elif is_sq_time:
                     exit_reason = f"{acc['auto_square_off_time']} Auto Sq-Off"
-                elif feed_stale:
-                    exit_reason = ""
-                elif track_by_spot:
-                    if pos_sp_dir == "LONG":
-                        if nifty_spot <= pos_sl_spot:
-                            exit_reason = "Breakeven SL" if (use_tsl and abs(pos_sl_spot - pos_sp_entry) < 0.05) else "Stop-Loss"
-                        elif nifty_spot >= pos_tgt_spot:
-                            exit_reason = "Target"
-                    elif pos_sp_dir == "SHORT":
-                        if nifty_spot >= pos_sl_spot:
-                            exit_reason = "Breakeven SL" if (use_tsl and abs(pos_sl_spot - pos_sp_entry) < 0.05) else "Stop-Loss"
-                        elif nifty_spot <= pos_tgt_spot:
-                            exit_reason = "Target"
                 elif pos["direction"] == "BUY":
                     if ltp <= float(pos["sl_price"]):
-                        exit_reason = "Breakeven SL" if (use_tsl and abs(float(pos["sl_price"]) - float(pos["entry_price"])) < 0.05) else "Stop-Loss"
+                        exit_reason = "Stop-Loss"
                     elif ltp >= float(pos["target_price"]):
                         exit_reason = "Target"
                 else:
                     if ltp >= float(pos["sl_price"]):
-                        exit_reason = "Breakeven SL" if (use_tsl and abs(float(pos["sl_price"]) - float(pos["entry_price"])) < 0.05) else "Stop-Loss"
+                        exit_reason = "Stop-Loss"
                     elif ltp <= float(pos["target_price"]):
                         exit_reason = "Target"
 
@@ -743,28 +572,12 @@ class PaperTradingEngine:
                         "SELECT * FROM paper_accounts WHERE account_id = ?", (acc["account_id"],)
                     ).fetchone()
 
-            # 2. Check daily loss kill-switch across open positions (and finish closing if earlier trigger happened while feed_stale)
+            # 2. Check daily loss kill-switch across open positions
             for acc_id, acc in list(accounts.items()):
                 lim = float(acc["daily_loss_limit"] or 0.0)
                 if lim <= 0 or not int(acc["enabled"]):
                     continue
                 if acc["kill_switched_date"] == trade_date:
-                    if not feed_stale:
-                        rem_pos = con.execute("SELECT * FROM paper_positions WHERE account_id = ?", (acc_id,)).fetchall()
-                        if rem_pos:
-                            for kpos in rem_pos:
-                                kltp = float(kpos["current_ltp"] or kpos["entry_price"])
-                                self._close_position_locked(
-                                    con, kpos, kltp, "Daily Loss Kill-Switch", now_dt,
-                                    bool(acc["include_charges"]), float(acc["slippage_pct"] or 0.0),
-                                )
-                            self._log_event(
-                                con, acc_id, "KILL_SWITCH",
-                                f"WS feed recovered — closed {len(rem_pos)} remaining kill-switched position(s).",
-                            )
-                            accounts[acc_id] = con.execute(
-                                "SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)
-                            ).fetchone()
                     continue
                 day_pnl = self._daily_realized_pnl(con, acc_id, trade_date) + self._open_unrealized_pnl(con, acc_id)
                 if day_pnl <= -lim:
@@ -772,158 +585,87 @@ class PaperTradingEngine:
                         "UPDATE paper_accounts SET kill_switched_date = ?, updated_at = ? WHERE account_id = ?",
                         (trade_date, _fmt_ts(now_dt), acc_id),
                     )
-                    closed_ks = 0
-                    if not feed_stale:
-                        ks_positions = con.execute("SELECT * FROM paper_positions WHERE account_id = ?", (acc_id,)).fetchall()
-                        for kpos in ks_positions:
-                            kltp = float(kpos["current_ltp"] or kpos["entry_price"])
-                            self._close_position_locked(
-                                con, kpos, kltp, "Daily Loss Kill-Switch", now_dt,
-                                bool(acc["include_charges"]), float(acc["slippage_pct"] or 0.0),
-                            )
-                            closed_ks += 1
                     self._log_event(
                         con, acc_id, "KILL_SWITCH",
-                        f"Daily loss limit -₹{lim:.0f} hit (P&L ₹{day_pnl:.0f}). Auto-Bot paused today"
-                        + (f" & closed {closed_ks} open pos." if closed_ks else "."),
+                        f"Daily loss limit -₹{lim:.0f} hit (P&L ₹{day_pnl:.0f}). Auto-Bot paused today.",
                     )
                     accounts[acc_id] = con.execute(
                         "SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)
                     ).fetchone()
 
-            # 3. Auto-entry signals (Original 3 strategies: A = T1 Nifty, B = T2 Stock ★, C = T2 Stock ★★)
+            # 3. Auto-entry signals (only during NSE hours in Live mode; anytime in Simulation mode)
             if allow_auto_entries:
-                nifty_sig_use: Optional[Dict[str, Any]] = feed.get("nifty_signal") or feed.get("nifty_5m_signal")
-
-                # Strategy A: T1 Nifty Signal
+                # Strategy A: T1 Nifty ITM Option (supports multiple concurrent/overlapping trades)
                 acc_n = accounts.get("nifty_signal")
-                if acc_n and int(acc_n["enabled"]) and nifty_sig_use:
-                    a_sq = _parse_hhmm(acc_n["auto_square_off_time"], (15, 15))
-                    a_cut = _parse_hhmm(acc_n["entry_cutoff_time"], (15, 0))
-                    n_time_ok = True if mode == "simulation" else (now_hm < a_sq and now_hm <= a_cut)
-                    sig_side = str(nifty_sig_use.get("side", "")).upper()
-                    sig_status = str(nifty_sig_use.get("outcome") or nifty_sig_use.get("status") or "OPEN").upper()
-                    sig_ts = int(nifty_sig_use.get("entry_time") or nifty_sig_use.get("time") or 0)
-                    sig_dt_iso = datetime.fromtimestamp(sig_ts, tz=IST).date().isoformat() if sig_ts > 0 else trade_date
-                    sig_fresh_ok = True if mode == "simulation" else (sig_ts > 0 and (now_dt.timestamp() - sig_ts) <= 420.0)
-                    if (
-                        n_time_ok
-                        and sig_fresh_ok
-                        and sig_side in ("LONG", "SHORT")
-                        and sig_status in ("OPEN", "ACTIVE")
-                        and (mode == "simulation" or sig_dt_iso == trade_date)
-                    ):
+                active_sigs = feed.get("nifty_signals_active")
+                if not isinstance(active_sigs, list) or not active_sigs:
+                    active_sigs = [nifty_sig] if nifty_sig else []
+                if acc_n and int(acc_n["enabled"]) and active_sigs:
+                    n_sq = _parse_hhmm(acc_n["auto_square_off_time"], (15, 15))
+                    n_cut = _parse_hhmm(acc_n["entry_cutoff_time"], (15, 0))
+                    n_time_ok = True if mode == "simulation" else (now_hm < n_sq and now_hm <= n_cut)
+                    for sig_item in active_sigs:
+                        if not isinstance(sig_item, dict):
+                            continue
+                        sig_side = str(sig_item.get("side", "")).upper()
+                        sig_status = str(sig_item.get("outcome") or sig_item.get("status") or "OPEN").upper()
+                        sig_ts = int(sig_item.get("entry_time") or sig_item.get("time") or 0)
+                        sig_dt_iso = datetime.fromtimestamp(sig_ts, tz=IST).date().isoformat() if sig_ts > 0 else trade_date
+                        sig_fresh_ok = True if mode == "simulation" else (sig_ts > 0 and (now_dt.timestamp() - sig_ts) <= 180.0)
+                        # Never enter closed or stale (>180s) signals
+                        if not (
+                            n_time_ok
+                            and sig_fresh_ok
+                            and sig_side in ("LONG", "SHORT")
+                            and sig_status in ("OPEN", "ACTIVE")
+                            and (mode == "simulation" or sig_dt_iso == trade_date)
+                        ):
+                            continue
                         sig_key = f"NIFTY_{sig_ts}_{sig_side}"
-                        sp_entry = float(nifty_sig_use.get("entry") or nifty_spot or 0.0)
-                        sp_sl = float(nifty_sig_use.get("sl") or 0.0)
-                        sp_tgt = float(nifty_sig_use.get("target") or 0.0)
-                        label_reason = f"T1 Nifty {sig_side} (9EMA+Vol+RSI)"
-
-                        already_past = False
-                        if sp_sl > 0 and sp_tgt > 0 and nifty_spot > 0:
-                            already_past = (
-                                (sig_side == "LONG" and (nifty_spot <= sp_sl or nifty_spot >= sp_tgt))
-                                or (sig_side == "SHORT" and (nifty_spot >= sp_sl or nifty_spot <= sp_tgt))
+                        t_mode = str(acc_n["trade_mode"])
+                        want_spot = t_mode in ("spot", "both")
+                        want_opt = t_mode in ("option", "both")
+                        opt_side = "CE" if sig_side == "LONG" else "PE"
+                        if want_spot and nifty_spot > 0:
+                            dir_s = "BUY" if sig_side == "LONG" else "SELL"
+                            self._open_position_locked(
+                                con, acc_n, trade_date, "NIFTY 50", "NIFTY 50 IDX", "SPOT", dir_s,
+                                nifty_spot, 1, "", 0.0,
+                                f"T1 Nifty {sig_side} (9EMA+Vol+OI 1:1.5)", sig_key, mode, now_dt,
+                                override_sl=float(sig_item.get("sl") or 0.0) or None,
+                                override_target=float(sig_item.get("target") or 0.0) or None,
                             )
-                        if already_past:
-                            con.execute(
-                                "INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key) VALUES (?, ?, ?, ?, ?)",
-                                ("nifty_signal", trade_date, "NIFTY", "OPTION" if str(acc_n["trade_mode"]) == "option" else "SPOT", sig_key),
-                            )
-                            if str(acc_n["trade_mode"]) == "both":
-                                con.execute(
-                                    "INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key) VALUES (?, ?, ?, ?, ?)",
-                                    ("nifty_signal", trade_date, "NIFTY 50", "SPOT", sig_key),
-                                )
-                            sk_k = f"nifty_signal|PAST|{sig_key}"
-                            if sk_k not in self._skip_logged_keys:
-                                self._skip_logged_keys.add(sk_k)
-                                self._log_event(
-                                    con, "nifty_signal", "SKIP",
-                                    f"Late entry skipped ({label_reason}): spot ₹{nifty_spot:.2f} already past SL ₹{sp_sl:.2f} / Tgt ₹{sp_tgt:.2f}",
-                                )
-                        else:
-                            t_mode = str(acc_n["trade_mode"])
-                            want_spot = t_mode in ("spot", "both")
-                            want_opt = t_mode in ("option", "both")
-                            opt_side = "CE" if sig_side == "LONG" else "PE"
-                            if want_spot and nifty_spot > 0:
-                                dir_s = "BUY" if sig_side == "LONG" else "SELL"
+                            acc_n = con.execute("SELECT * FROM paper_accounts WHERE account_id = 'nifty_signal'").fetchone()
+                        if want_opt:
+                            if sig_item.get("opt_entry") and float(sig_item.get("opt_entry") or 0.0) > 0:
+                                c_name = str(sig_item.get("opt_contract") or f"NIFTY {opt_side}")
+                                o_strike = float(sig_item.get("opt_strike") or 0.0)
+                                o_type = str(sig_item.get("opt_type") or opt_side)
+                                o_lot = int(sig_item.get("opt_lot_size") or 65)
+                                o_entry = float(sig_item.get("opt_entry") or 0.0)
+                                o_sl = float(sig_item.get("opt_sl") or 0.0) or None
+                                o_tgt = float(sig_item.get("opt_target") or 0.0) or None
+                                o_reason = str(sig_item.get("opt_reason") or f"T1 Nifty {sig_side} → {c_name} (ITM)")
+                            elif opt_side in nifty_opts:
+                                nopt = nifty_opts[opt_side]
+                                o_entry = float(nopt.get("ltp") or 0.0)
+                                c_name = str(nopt.get("contract_name") or f"NIFTY {opt_side}")
+                                o_strike = float(nopt.get("strike") or 0.0)
+                                o_type = opt_side
+                                o_lot = int(nopt.get("lot_size") or 65)
+                                o_sl = None
+                                o_tgt = None
+                                o_reason = f"T1 Nifty {sig_side} → {c_name} (ITM)"
+                            else:
+                                o_entry = 0.0
+                            if o_entry > 0:
                                 self._open_position_locked(
-                                    con, acc_n, trade_date, "NIFTY 50", "NIFTY 50 IDX", "SPOT", dir_s,
-                                    nifty_spot, 1, "", 0.0, label_reason, sig_key, mode, now_dt,
-                                    override_sl=sp_sl or None, override_target=sp_tgt or None,
-                                    spot_entry=sp_entry, sl_spot=sp_sl, target_spot=sp_tgt, spot_dir=sig_side,
+                                    con, acc_n, trade_date, "NIFTY",
+                                    c_name, "OPTION", "BUY", o_entry,
+                                    o_lot, o_type, o_strike, o_reason, sig_key, mode, now_dt,
+                                    override_sl=o_sl, override_target=o_tgt,
                                 )
                                 acc_n = con.execute("SELECT * FROM paper_accounts WHERE account_id = 'nifty_signal'").fetchone()
-                            if want_opt:
-                                nopt = nifty_opts.get(opt_side)
-                                nopt_ltp = float(nopt.get("ltp") or 0.0) if nopt else 0.0
-                                if not nopt or nopt_ltp <= 0:
-                                    sk_k = f"nifty_signal|NOOPT|{sig_key}"
-                                    if sk_k not in self._skip_logged_keys:
-                                        self._skip_logged_keys.add(sk_k)
-                                        self._log_event(
-                                            con, "nifty_signal", "SKIP",
-                                            f"Missing live ATM {opt_side} option quote for {label_reason}",
-                                        )
-                                else:
-                                    self._open_position_locked(
-                                        con, acc_n, trade_date, "NIFTY",
-                                        str(nopt.get("contract_name") or f"NIFTY {opt_side}"),
-                                        "OPTION", "BUY", nopt_ltp,
-                                        int(nopt.get("lot_size") or 65), opt_side,
-                                        float(nopt.get("strike") or 0.0),
-                                        f"T1 Nifty {sig_side} → {opt_side}", sig_key, mode, now_dt,
-                                        spot_entry=sp_entry, sl_spot=sp_sl, target_spot=sp_tgt, spot_dir=sig_side,
-                                    )
-
-                # Strategy B (stock_star: stars >= 1) & Strategy C (stock_dstar: stars >= 2)
-                for acc_id, min_stars in (("stock_star", 1), ("stock_dstar", 2)):
-                    acc_s = accounts.get(acc_id)
-                    if not acc_s or not int(acc_s["enabled"]):
-                        continue
-                    s_sq = _parse_hhmm(acc_s["auto_square_off_time"], (15, 15))
-                    s_cut = _parse_hhmm(acc_s["entry_cutoff_time"], (10, 30))
-                    if mode == "live" and not (now_hm < s_sq and now_hm <= s_cut):
-                        continue
-                    t_mode = str(acc_s["trade_mode"])
-                    want_spot = t_mode in ("spot", "both")
-                    want_opt = t_mode in ("option", "both")
-                    for m in stock_matches:
-                        stars = int(m.get("stars") or 0)
-                        if stars < min_stars:
-                            continue
-                        sym = str(m.get("symbol") or "")
-                        m_side = str(m.get("side") or "gainer").lower()
-                        if not sym:
-                            continue
-                        sig_key = m_side  # Prevents double buy when stock upgrades ★ -> ★★
-                        reason = (
-                            "★★ 9:15 EMA+Vol + 3-OTM OI" if stars >= 2 else "★ 9:15 EMA+Vol"
-                        ) + f" ({'Gainer' if m_side == 'gainer' else 'Loser'})"
-                        if want_spot:
-                            ltp_s = float(m.get("ltp") or quotes_eq.get(sym) or 0.0)
-                            if ltp_s > 0:
-                                dir_s = "SELL" if m_side == "loser" else "BUY"
-                                self._open_position_locked(
-                                    con, acc_s, trade_date, sym, f"{sym} EQ", "SPOT", dir_s,
-                                    ltp_s, 1, "", 0.0, reason, sig_key, mode, now_dt,
-                                )
-                                acc_s = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)).fetchone()
-                        if want_opt:
-                            opt_type = "PE" if m_side == "loser" else "CE"
-                            opt_info = quotes_opt.get(f"{sym}:{opt_type}")
-                            if opt_info and float(opt_info.get("ltp") or 0.0) > 0:
-                                self._open_position_locked(
-                                    con, acc_s, trade_date, sym,
-                                    str(opt_info.get("contract_name") or f"{sym} {opt_type}"),
-                                    "OPTION", "BUY", float(opt_info["ltp"]),
-                                    int(opt_info.get("lot_size") or 1), opt_type,
-                                    float(opt_info.get("strike") or 0.0),
-                                    f"{reason} → {opt_type}", sig_key, mode, now_dt,
-                                )
-                                acc_s = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)).fetchone()
 
             con.commit()
 
@@ -943,15 +685,15 @@ class PaperTradingEngine:
             return float(quotes_eq.get(sym) or 0.0)
         opt_type = str(pos["option_type"] or "CE")
         if sym == "NIFTY":
-            # STRICT exact contract_name match (includes expiry tag in live mode) so rollover never mixes weeks!
+            # Prefer matching contract name in nifty_opts by strike/type
             c_name = str(pos["instrument"])
             for info in nifty_opts.values():
                 if info.get("contract_name") == c_name:
                     return float(info.get("ltp") or 0.0)
-            direct = quotes_opt.get(f"CONTRACT:{c_name}")
-            if direct and float(direct.get("ltp") or 0.0) > 0:
-                return float(direct["ltp"])
-            return 0.0
+            alt = nifty_opts.get(opt_type)
+            if alt and abs(float(alt.get("strike") or 0.0) - float(pos["strike"] or 0.0)) < 1e-6:
+                return float(alt.get("ltp") or 0.0)
+            return float(quotes_opt.get(f"CONTRACT:{c_name}", {}).get("ltp") or 0.0)
         c_name = str(pos["instrument"])
         direct = quotes_opt.get(f"CONTRACT:{c_name}")
         if direct and float(direct.get("ltp") or 0.0) > 0:
@@ -962,6 +704,8 @@ class PaperTradingEngine:
         return 0.0
 
     def update_account_settings(self, account_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+        if account_id not in _ACCOUNT_ORDER:
+            raise KeyError(f"Unknown account: {account_id}")
         with self._lock, self._conn() as con:
             row = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (account_id,)).fetchone()
             if not row:
@@ -974,8 +718,8 @@ class PaperTradingEngine:
             lots = max(1, min(50, int(updates.get("option_lots", row["option_lots"]))))
             sl_pct = max(0.5, min(90.0, float(updates.get("sl_pct", row["sl_pct"]))))
             tgt_pct = max(1.0, min(500.0, float(updates.get("target_pct", row["target_pct"]))))
-            spot_sl = max(0.1, min(500.0, float(updates.get("spot_sl_pct", row["spot_sl_pct"]))))
-            spot_tgt = max(0.2, min(1000.0, float(updates.get("spot_target_pct", row["spot_target_pct"]))))
+            spot_sl = max(0.1, min(20.0, float(updates.get("spot_sl_pct", row["spot_sl_pct"]))))
+            spot_tgt = max(0.2, min(50.0, float(updates.get("spot_target_pct", row["spot_target_pct"]))))
             max_open = max(1, min(20, int(updates.get("max_open_trades", row["max_open_trades"]))))
             daily_lim = max(0.0, min(5000000.0, float(updates.get("daily_loss_limit", row["daily_loss_limit"]))))
             cut_default = (15, 0) if account_id == "nifty_signal" else (10, 30)
@@ -985,7 +729,6 @@ class PaperTradingEngine:
             sq_h, sq_m = _parse_hhmm(sq_time, (15, 15))
             sq_time = f"{sq_h:02d}:{sq_m:02d}"
             inc_chg = 1 if updates.get("include_charges", bool(row["include_charges"])) else 0
-            use_tsl = 1 if updates.get("trailing_sl", bool(row["trailing_sl"])) else 0
             slip = max(0.0, min(2.0, float(updates.get("slippage_pct", row["slippage_pct"]))))
             con.execute(
                 """
@@ -993,38 +736,26 @@ class PaperTradingEngine:
                     enabled = ?, trade_mode = ?, per_trade_capital = ?, option_lots = ?,
                     sl_pct = ?, target_pct = ?, spot_sl_pct = ?, spot_target_pct = ?,
                     max_open_trades = ?, daily_loss_limit = ?, entry_cutoff_time = ?, auto_square_off_time = ?,
-                    include_charges = ?, slippage_pct = ?, trailing_sl = ?, updated_at = ?
+                    include_charges = ?, slippage_pct = ?, updated_at = ?
                 WHERE account_id = ?
                 """,
                 (
                     enabled, t_mode, per_trade, lots, sl_pct, tgt_pct, spot_sl, spot_tgt,
-                    max_open, daily_lim, cut_time, sq_time, inc_chg, slip, use_tsl, _fmt_ts(_now_ist()), account_id,
+                    max_open, daily_lim, cut_time, sq_time, inc_chg, slip, _fmt_ts(_now_ist()), account_id,
                 ),
             )
             self._log_event(con, account_id, "CONFIG", f"Updated: Auto={'ON' if enabled else 'OFF'}, Mode={t_mode.upper()}, Lots={lots}")
             con.commit()
         return self.get_state()
 
-    def get_open_contract_names(self) -> List[str]:
-        """Return distinct open option contract names so live WS keeps them subscribed across restart/relogin."""
-        with self._lock, self._conn() as con:
-            rows = con.execute(
-                "SELECT DISTINCT instrument FROM paper_positions WHERE instrument_type = 'OPTION'"
-            ).fetchall()
-        return [str(r["instrument"]) for r in rows if r["instrument"]]
-
     def reset_account(self, account_id: str, starting_capital: Optional[float] = None) -> Dict[str, Any]:
+        if account_id not in _ACCOUNT_ORDER:
+            raise KeyError(f"Unknown account: {account_id}")
         with self._lock, self._conn() as con:
             row = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (account_id,)).fetchone()
             if not row:
                 raise KeyError(f"Unknown account: {account_id}")
-            if starting_capital is not None:
-                sc_val = float(starting_capital)
-                if not math.isfinite(sc_val) or sc_val < 1000.0 or sc_val > 100_000_000.0:
-                    raise ValueError("starting_capital must be finite and between 1,000 and 10,00,00,000")
-                cap = sc_val
-            else:
-                cap = float(row["starting_capital"])
+            cap = float(starting_capital) if (starting_capital and starting_capital >= 1000) else float(row["starting_capital"])
             con.execute("DELETE FROM paper_positions WHERE account_id = ?", (account_id,))
             con.execute("DELETE FROM paper_trades WHERE account_id = ?", (account_id,))
             con.execute("DELETE FROM paper_daily_entries WHERE account_id = ?", (account_id,))
@@ -1058,10 +789,22 @@ class PaperTradingEngine:
     def square_off_all(self, account_id: Optional[str] = None) -> Dict[str, Any]:
         with self._lock, self._conn() as con:
             if account_id:
-                rows = con.execute("SELECT * FROM paper_positions WHERE account_id = ?", (account_id,)).fetchall()
+                if account_id not in _ACCOUNT_ORDER:
+                    rows = []
+                else:
+                    rows = con.execute("SELECT * FROM paper_positions WHERE account_id = ?", (account_id,)).fetchall()
             else:
-                rows = con.execute("SELECT * FROM paper_positions").fetchall()
-            accounts = {r["account_id"]: r for r in con.execute("SELECT * FROM paper_accounts").fetchall()}
+                rows = con.execute(
+                    f"SELECT * FROM paper_positions WHERE account_id IN ({_ACTIVE_SQL_PLACEHOLDERS})",
+                    _ACTIVE_SQL_PARAMS,
+                ).fetchall()
+            accounts = {
+                r["account_id"]: r
+                for r in con.execute(
+                    f"SELECT * FROM paper_accounts WHERE account_id IN ({_ACTIVE_SQL_PLACEHOLDERS})",
+                    _ACTIVE_SQL_PARAMS,
+                ).fetchall()
+            }
             now_dt = _now_ist()
             for pos in rows:
                 acc = accounts.get(pos["account_id"])
@@ -1077,7 +820,12 @@ class PaperTradingEngine:
     def export_csv(self, account_id: str) -> str:
         with self._lock, self._conn() as con:
             if account_id == "all":
-                rows = con.execute("SELECT * FROM paper_trades ORDER BY id DESC").fetchall()
+                rows = con.execute(
+                    f"SELECT * FROM paper_trades WHERE account_id IN ({_ACTIVE_SQL_PLACEHOLDERS}) ORDER BY id DESC",
+                    _ACTIVE_SQL_PARAMS,
+                ).fetchall()
+            elif account_id not in _ACCOUNT_ORDER:
+                rows = []
             else:
                 rows = con.execute(
                     "SELECT * FROM paper_trades WHERE account_id = ? ORDER BY id DESC", (account_id,)
@@ -1100,42 +848,203 @@ class PaperTradingEngine:
             ])
         return buf.getvalue()
 
+    def get_account_sq_hhmm(self, account_id: str = "nifty_signal") -> Tuple[int, int]:
+        with self._lock, self._conn() as con:
+            row = con.execute("SELECT auto_square_off_time FROM paper_accounts WHERE account_id = ?", (account_id,)).fetchone()
+        return _parse_hhmm(str(row["auto_square_off_time"]) if row else "15:15", (15, 15))
+
+    def sync_today_chart_trades(
+        self,
+        resolved_trades: List[Dict[str, Any]],
+        starting_capital: float = 50000.0,
+    ) -> Dict[str, Any]:
+        """Replay today's Nifty ITM option signals chronologically with ₹50,000 capital, 1 lot, concurrent entries."""
+        account_id = "nifty_signal"
+        cap = max(1000.0, float(starting_capital or 50000.0))
+        now_s = _fmt_ts(_now_ist())
+
+        with self._lock, self._conn() as con:
+            row = con.execute("SELECT * FROM paper_accounts WHERE account_id = ?", (account_id,)).fetchone()
+            inc_charges = bool(row["include_charges"]) if row else True
+
+            con.execute("DELETE FROM paper_positions WHERE account_id = ?", (account_id,))
+            con.execute("DELETE FROM paper_trades WHERE account_id = ?", (account_id,))
+            con.execute("DELETE FROM paper_daily_entries WHERE account_id = ?", (account_id,))
+            con.execute("DELETE FROM paper_events WHERE account_id = ?", (account_id,))
+
+            con.execute(
+                """
+                UPDATE paper_accounts SET
+                    label = ?, short_label = ?, description = ?,
+                    enabled = 1, trade_mode = 'option',
+                    starting_capital = ?, cash_balance = ?,
+                    option_lots = 1, sl_pct = 15.0, target_pct = 22.5,
+                    max_open_trades = 10, slippage_pct = 0.0,
+                    kill_switched_date = '', updated_at = ?
+                WHERE account_id = ?
+                """,
+                (
+                    DEFAULT_ACCOUNTS[0]["label"], DEFAULT_ACCOUNTS[0]["short_label"],
+                    DEFAULT_ACCOUNTS[0]["description"], cap, cap, now_s, account_id,
+                ),
+            )
+
+            # Build event timeline: exits (0) before entries (1) at the same minute so freed cash is available
+            timeline: List[Tuple[int, int, int]] = []
+            for idx, tr in enumerate(resolved_trades):
+                timeline.append((int(tr["entry_ts"]), 1, idx))
+                if not tr.get("is_open"):
+                    timeline.append((int(tr["exit_ts"]), 0, idx))
+            timeline.sort(key=lambda x: (x[0], x[1], x[2]))
+
+            cash = cap
+            opened: Dict[int, Dict[str, Any]] = {}
+            mode = self.db_mode
+
+            for _ts, kind, idx in timeline:
+                tr = resolved_trades[idx]
+                if kind == 1:
+                    entry_price = round(float(tr["entry_price"]), 2)
+                    sl_price = round(float(tr["sl_price"]), 2)
+                    target_price = round(float(tr["target_price"]), 2)
+                    qty = int(tr["qty"])
+                    capital_used = round(entry_price * qty, 2)
+                    entry_charges = _calc_order_charges(capital_used, "OPTION", inc_charges)
+                    needed = round(capital_used + entry_charges, 2)
+                    if needed > cash:
+                        con.execute(
+                            "INSERT INTO paper_events (ts, account_id, event_type, message) VALUES (?, ?, ?, ?)",
+                            (tr["entry_time_str"], account_id, "SKIP",
+                             f"{tr['contract_name']}: need ₹{needed:.0f} > available ₹{cash:.0f}"),
+                        )
+                        continue
+                    cash = round(cash - needed, 2)
+                    info = {
+                        **tr,
+                        "capital_used": capital_used,
+                        "entry_charges": entry_charges,
+                    }
+                    opened[idx] = info
+                    con.execute(
+                        "INSERT OR IGNORE INTO paper_daily_entries VALUES (?, ?, ?, ?, ?)",
+                        (account_id, tr["trade_date"], "NIFTY", "OPTION", tr["signal_key"]),
+                    )
+                    con.execute(
+                        "INSERT INTO paper_events (ts, account_id, event_type, message) VALUES (?, ?, ?, ?)",
+                        (tr["entry_time_str"], account_id, "ENTRY",
+                         f"AUTO BUY {tr['contract_name']} x{qty} @ ₹{entry_price:.2f} | SL ₹{sl_price:.2f} (Risk ₹{tr['risk_rs']:.0f}) / Tgt ₹{target_price:.2f}"),
+                    )
+                else:
+                    info = opened.pop(idx, None)
+                    if not info:
+                        continue
+                    exit_price = round(float(info["exit_price"]), 2)
+                    qty = int(info["qty"])
+                    capital_used = float(info["capital_used"])
+                    entry_charges = float(info["entry_charges"])
+                    exit_charges = _calc_order_charges(exit_price * qty, "OPTION", inc_charges)
+                    total_charges = round(entry_charges + exit_charges, 2)
+                    gross_pnl = round((exit_price - float(info["entry_price"])) * qty, 2)
+                    net_pnl = round(gross_pnl - total_charges, 2)
+                    ret_pct = round((net_pnl / capital_used) * 100.0, 2) if capital_used > 0 else 0.0
+                    cash = round(max(0.0, cash + capital_used + gross_pnl - exit_charges), 2)
+                    con.execute(
+                        """
+                        INSERT INTO paper_trades (
+                            account_id, trade_date, symbol, instrument, instrument_type, direction,
+                            option_type, strike, lot_size, lots, qty, entry_time, exit_time,
+                            signal_price, entry_price, exit_price, sl_price, target_price,
+                            entry_charges, exit_charges, total_charges, gross_pnl, net_pnl,
+                            return_pct, exit_reason, signal_reason, mode
+                        ) VALUES (?, ?, 'NIFTY', ?, 'OPTION', 'BUY', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            account_id, info["trade_date"], info["contract_name"],
+                            info["option_type"], float(info["strike"]), qty, qty,
+                            info["entry_time_str"], info["exit_time_str"],
+                            float(info["signal_price"]), float(info["entry_price"]), exit_price,
+                            float(info["sl_price"]), float(info["target_price"]),
+                            entry_charges, exit_charges, total_charges, gross_pnl, net_pnl,
+                            ret_pct, info["exit_reason"], info["signal_reason"], mode,
+                        ),
+                    )
+                    sign = "+" if net_pnl >= 0 else ""
+                    con.execute(
+                        "INSERT INTO paper_events (ts, account_id, event_type, message) VALUES (?, ?, ?, ?)",
+                        (info["exit_time_str"], account_id, "EXIT",
+                         f"{info['exit_reason']}: {info['contract_name']} @ ₹{exit_price:.2f} | Net {sign}₹{net_pnl:.2f}"),
+                    )
+
+            # Insert any trades still open
+            for _idx, info in sorted(opened.items()):
+                con.execute(
+                    """
+                    INSERT INTO paper_positions (
+                        account_id, trade_date, symbol, instrument, instrument_type, direction,
+                        option_type, strike, lot_size, lots, qty, entry_time, signal_price,
+                        entry_price, current_ltp, sl_price, target_price, entry_charges,
+                        capital_used, signal_reason, signal_key, mode
+                    ) VALUES (?, ?, 'NIFTY', ?, 'OPTION', 'BUY', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        account_id, info["trade_date"], info["contract_name"],
+                        info["option_type"], float(info["strike"]), int(info["qty"]), int(info["qty"]),
+                        info["entry_time_str"], float(info["signal_price"]), float(info["entry_price"]),
+                        float(info["current_ltp"]), float(info["sl_price"]), float(info["target_price"]),
+                        float(info["entry_charges"]), float(info["capital_used"]),
+                        info["signal_reason"], info["signal_key"], mode,
+                    ),
+                )
+
+            con.execute(
+                "UPDATE paper_accounts SET cash_balance = ?, updated_at = ? WHERE account_id = ?",
+                (cash, now_s, account_id),
+            )
+            con.execute(
+                "DELETE FROM paper_events WHERE id NOT IN (SELECT id FROM paper_events ORDER BY id DESC LIMIT 60)"
+            )
+            con.commit()
+        return self.get_state()
+
     def get_state(self, feed_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         today_iso = _now_ist().date().isoformat()
         with self._lock, self._conn() as con:
-            acc_rows = con.execute("SELECT * FROM paper_accounts").fetchall()
-            pos_rows = con.execute("SELECT * FROM paper_positions ORDER BY id DESC").fetchall()
+            acc_rows = con.execute(
+                f"SELECT * FROM paper_accounts WHERE account_id IN ({_ACTIVE_SQL_PLACEHOLDERS})",
+                _ACTIVE_SQL_PARAMS,
+            ).fetchall()
+            pos_rows = con.execute(
+                f"SELECT * FROM paper_positions WHERE account_id IN ({_ACTIVE_SQL_PLACEHOLDERS}) ORDER BY id DESC",
+                _ACTIVE_SQL_PARAMS,
+            ).fetchall()
             # Aggregate stats over ALL closed trades; return latest 200 rows to UI table
-            all_trade_rows = con.execute("SELECT * FROM paper_trades ORDER BY id DESC").fetchall()
-            event_rows = con.execute("SELECT * FROM paper_events ORDER BY id DESC LIMIT 30").fetchall()
+            all_trade_rows = con.execute(
+                f"SELECT * FROM paper_trades WHERE account_id IN ({_ACTIVE_SQL_PLACEHOLDERS}) ORDER BY id DESC",
+                _ACTIVE_SQL_PARAMS,
+            ).fetchall()
+            event_rows = con.execute(
+                f"SELECT * FROM paper_events WHERE account_id IN ({_ACTIVE_SQL_PLACEHOLDERS}) ORDER BY id DESC LIMIT 30",
+                _ACTIVE_SQL_PARAMS,
+            ).fetchall()
 
         pos_by_acc: Dict[str, List[Dict[str, Any]]] = {aid: [] for aid in _ACCOUNT_ORDER}
         positions_out: List[Dict[str, Any]] = []
-        meta_nifty_ltp = float((feed_meta or {}).get("nifty_ltp") or 0.0)
         for r in pos_rows:
             d = dict(r)
             unreal = _calc_unrealized(d["direction"], float(d["entry_price"]), float(d["current_ltp"]), int(d["qty"]))
             d["unrealized_gross"] = unreal
             d["unrealized_net"] = round(unreal - float(d["entry_charges"] or 0.0), 2)
-            # Progress between SL (0%) and Target (100%) — use Nifty spot levels for spot-tracked Nifty trades!
-            sl_sp = float(d.get("sl_spot") or 0.0)
-            tgt_sp = float(d.get("target_spot") or 0.0)
-            sp_dir = str(d.get("spot_dir") or "")
-            if sl_sp > 0 and tgt_sp > 0 and meta_nifty_ltp > 0 and d.get("symbol") in ("NIFTY", "NIFTY 50"):
-                if sp_dir == "SHORT":
-                    span = sl_sp - tgt_sp
-                    d["progress_pct"] = round(max(0.0, min(100.0, ((sl_sp - meta_nifty_ltp) / span) * 100.0)), 1) if span > 0 else 50.0
-                else:
-                    span = tgt_sp - sl_sp
-                    d["progress_pct"] = round(max(0.0, min(100.0, ((meta_nifty_ltp - sl_sp) / span) * 100.0)), 1) if span > 0 else 50.0
+            r_pts = round(abs(float(d["entry_price"]) - float(d["sl_price"])), 2)
+            d["risk_pts"] = r_pts
+            d["risk_rs"] = round(r_pts * int(d["qty"]), 2)
+            # Progress between SL (0%) and Target (100%)
+            sl_p, tgt_p, cur_p = float(d["sl_price"]), float(d["target_price"]), float(d["current_ltp"])
+            if d["direction"] == "SELL":
+                span = sl_p - tgt_p
+                d["progress_pct"] = round(max(0.0, min(100.0, ((sl_p - cur_p) / span) * 100.0)), 1) if span > 0 else 50.0
             else:
-                sl_p, tgt_p, cur_p = float(d["sl_price"]), float(d["target_price"]), float(d["current_ltp"])
-                if d["direction"] == "SELL":
-                    span = sl_p - tgt_p
-                    d["progress_pct"] = round(max(0.0, min(100.0, ((sl_p - cur_p) / span) * 100.0)), 1) if span > 0 else 50.0
-                else:
-                    span = tgt_p - sl_p
-                    d["progress_pct"] = round(max(0.0, min(100.0, ((cur_p - sl_p) / span) * 100.0)), 1) if span > 0 else 50.0
+                span = tgt_p - sl_p
+                d["progress_pct"] = round(max(0.0, min(100.0, ((cur_p - sl_p) / span) * 100.0)), 1) if span > 0 else 50.0
             positions_out.append(d)
             pos_by_acc.setdefault(d["account_id"], []).append(d)
 
@@ -1143,6 +1052,9 @@ class PaperTradingEngine:
         all_trades_dicts: List[Dict[str, Any]] = []
         for r in all_trade_rows:
             d = dict(r)
+            r_pts = round(abs(float(d["entry_price"]) - float(d["sl_price"])), 2)
+            d["risk_pts"] = r_pts
+            d["risk_rs"] = round(r_pts * int(d["qty"]), 2)
             all_trades_dicts.append(d)
             trades_by_acc.setdefault(d["account_id"], []).append(d)
         trades_out = all_trades_dicts[:200]
@@ -1183,7 +1095,6 @@ class PaperTradingEngine:
             equity = round(float(a["cash_balance"]) + invested + unreal_gross, 2)
             a["enabled"] = bool(a["enabled"])
             a["include_charges"] = bool(a["include_charges"])
-            a["trailing_sl"] = bool(a.get("trailing_sl", 0))
             a["invested"] = invested
             a["unrealized_pnl"] = unreal
             a["unrealized_gross"] = unreal_gross

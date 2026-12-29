@@ -20,7 +20,11 @@ from app.indicators import (
     normalize_timeframe,
     round_to_strike,
 )
-from app.nifty_signals import evaluate_nifty_ema9_oi_signals
+from app.nifty_signals import (
+    build_option_chart_signals,
+    evaluate_nifty_ema9_oi_signals,
+    resolve_option_trade_from_candles,
+)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -412,24 +416,8 @@ class MarketSimulator:
     ) -> Dict:
         """Return a complete UI snapshot payload with custom timeframes, candle types, and indicators."""
         with self._lock:
-            t_str = str(terminal)
-            term_norm = "3" if t_str == "3" else ("1" if t_str == "1" else ("2" if t_str == "2" else "all"))
+            term_norm = "1" if str(terminal) == "1" else ("2" if str(terminal) == "2" else "all")
             need_t1 = term_norm in ("1", "all")
-            idx_hdr_fast = [
-                {k: v for k, v in self.indices_quote["NIFTY 50"].items() if k != "anchor"},
-                {k: v for k, v in self.indices_quote["BANK NIFTY"].items() if k != "anchor"},
-                {k: v for k, v in self.indices_quote["SENSEX"].items() if k != "anchor"},
-            ]
-            if term_norm == "3":
-                return {
-                    "timestamp": int(time.time()),
-                    "mode": "simulation",
-                    "mode_label": "LIVE 1s SIMULATION",
-                    "terminal": "3",
-                    "indices_header": idx_hdr_fast,
-                    "status_message": "Simulation mode active",
-                    "stale_ws": False,
-                }
             n_tf = normalize_timeframe(nifty_tf)
             n_ct = normalize_candle_type(nifty_candle_type)
             no_tf = normalize_timeframe(nifty_opt_tf)
@@ -533,7 +521,8 @@ class MarketSimulator:
                     n_opt_ref_spot = float(nifty_q["ltp"])
 
                 n_opt_type = "CE" if n_opt_side == "LONG" else "PE"
-                n_opt_atm = round_to_strike(n_opt_ref_spot, 50.0)
+                n_atm_base = round_to_strike(n_opt_ref_spot, 50.0)
+                n_opt_atm = n_atm_base - 50.0 if n_opt_type == "CE" else n_atm_base + 50.0
                 n_opt_kind = "NIFTY_CE" if n_opt_type == "CE" else "NIFTY_PE"
                 n_opt_raw = self._get_or_init_candles("NIFTY 50", n_opt_kind, no_tf)
                 no_inds = list(nifty_opt_indicators) if nifty_opt_indicators is not None else ["ema9", "volume"]
@@ -544,21 +533,34 @@ class MarketSimulator:
                 )
                 n_opt_ltp = self._option_price_for_strike(nifty_q["ltp"], n_opt_atm, n_opt_type, 140.0, 50.0)
                 n_opt_pct = round(nifty_q["pct"] * (3.2 if n_opt_type == "CE" else -3.0), 2)
+                n_contract_label = f"NIFTY {int(n_opt_atm):,} {n_opt_type}"
+                n_opt_sigs = build_option_chart_signals(
+                    nifty_sigs,
+                    n_opt_raw,
+                    contract_name=n_contract_label,
+                    strike=float(n_opt_atm),
+                    opt_type=n_opt_type,
+                    lot_size=65,
+                    timeframe=no_tf,
+                    is_market_open=True,
+                )
                 nifty_atm_option_payload = {
                     "has_data": True,
                     "symbol": "NIFTY",
-                    "contract_name": f"NIFTY {int(n_opt_atm):,} {n_opt_type}",
+                    "contract_name": n_contract_label,
                     "expiry": "Sim",
                     "option_type": n_opt_type,
                     "signal_side": n_opt_side,
                     "signal_source": n_opt_source,
                     "strike": n_opt_atm,
+                    "lot_size": 65,
                     "ltp": n_opt_ltp,
                     "change": 0.0,
                     "pct": n_opt_pct,
                     "timeframe": no_tf,
                     "candle_type": no_ct,
                     "chart": n_opt_enriched,
+                    "signals": n_opt_sigs,
                 }
 
             if term_norm == "1":
@@ -780,20 +782,15 @@ class MarketSimulator:
             nifty_ltp = float(self.indices_quote.get("NIFTY 50", {}).get("ltp") or 0.0)
             if nifty_ltp > 0:
                 n_atm = round_to_strike(nifty_ltp, 50.0)
-                # Populate +/-5 strikes around ATM so open simulated option positions never freeze when spot shifts strikes
-                for offset in range(-5, 6):
-                    stk = float(n_atm + offset * 50.0)
-                    s_lbl = int(stk) if stk.is_integer() else stk
-                    dist = abs(nifty_ltp - stk)
-                    tv = max(8.0, 125.0 - dist * 0.22 + (nifty_ltp % 17.0) * 0.4)
-                    for ot in ("CE", "PE"):
-                        intr = max(0.0, (nifty_ltp - stk) if ot == "CE" else (stk - nifty_ltp))
-                        prem = round(max(1.0, intr + tv), 2)
-                        c_name = f"NIFTY {s_lbl} {ot}"
-                        info = {"contract_name": c_name, "strike": stk, "option_type": ot, "ltp": prem, "lot_size": 65}
-                        if offset == 0:
-                            nifty_options[ot] = info
-                        stock_options[f"CONTRACT:{c_name}"] = info
+                for ot in ("CE", "PE"):
+                    itm_st = n_atm - 50.0 if ot == "CE" else n_atm + 50.0
+                    n_lbl = int(itm_st) if float(itm_st).is_integer() else itm_st
+                    intr = max(0.0, (nifty_ltp - itm_st) if ot == "CE" else (itm_st - nifty_ltp))
+                    prem = round(max(12.0, intr + 125.0 + (nifty_ltp % 17.0) * 0.4), 2)
+                    c_name = f"NIFTY {n_lbl} {ot}"
+                    info = {"contract_name": c_name, "strike": float(itm_st), "option_type": ot, "ltp": prem, "lot_size": 65}
+                    nifty_options[ot] = info
+                    stock_options[f"CONTRACT:{c_name}"] = info
 
             sorted_g = sorted(self.stocks.values(), key=lambda x: x["pct"], reverse=True)
             sorted_l = sorted(self.stocks.values(), key=lambda x: x["pct"])
@@ -843,9 +840,39 @@ class MarketSimulator:
             "nifty_ltp": nifty_ltp,
             "nifty_options": nifty_options,
             "nifty_signal": nifty_sig,
-            "nifty_5m_signal": nifty_sig,
-            "nifty_pdh_signal": nifty_sig,
+            "nifty_signals_active": [nifty_sig],
             "stock_ltps": stock_ltps,
             "stock_options": stock_options,
             "stock_matches": stock_matches,
         }
+
+    def build_today_nifty_itm_option_trades(self, auto_sq_hhmm=(15, 15)):
+        """Replay simulated today's Nifty 1m signals onto simulated ITM option 1m candles."""
+        now_ist = datetime.now(IST)
+        with self._lock:
+            nifty_raw = [dict(c) for c in self._get_or_init_candles("NIFTY 50", "index", "1m")]
+            ce_raw = [dict(c) for c in self._get_or_init_candles("NIFTY 50", "NIFTY_CE", "1m")]
+            pe_raw = [dict(c) for c in self._get_or_init_candles("NIFTY 50", "NIFTY_PE", "1m")]
+            nifty_ce_ois = {k: self.nifty_oi_offsets[(k * 50, "CE")] for k in (0, 1, 2, 3)}
+            nifty_pe_ois = {k: self.nifty_oi_offsets[(k * 50, "PE")] for k in (0, -1, -2, -3)}
+        sim_ce = float(sum(nifty_ce_ois[k] for k in (1, 2, 3)))
+        sim_pe = float(sum(nifty_pe_ois[k] for k in (-1, -2, -3)))
+        sim_oi_map = {
+            int(b["time"]): ((sim_ce * 0.85, sim_pe * 1.15) if float(b["close"]) >= float(b["open"]) else (sim_ce * 1.15, sim_pe * 0.85))
+            for b in nifty_raw
+        }
+        sigs = evaluate_nifty_ema9_oi_signals(nifty_raw, sim_oi_map, timeframe="1m", is_market_open=True)
+        today_date = str((sigs.get("stats") or {}).get("today_date") or now_ist.date().isoformat())
+        resolved = []
+        for sig in sigs.get("signals") or []:
+            ot = "CE" if sig["side"] == "LONG" else "PE"
+            atm = round_to_strike(float(sig["entry"]), 50.0)
+            itm_st = atm - 50.0 if ot == "CE" else atm + 50.0
+            c_name = f"NIFTY {int(itm_st)} {ot}"
+            tr = resolve_option_trade_from_candles(
+                sig, ce_raw if ot == "CE" else pe_raw, c_name, float(itm_st), ot,
+                lot_size=65, auto_sq_hhmm=auto_sq_hhmm, is_market_open=True,
+            )
+            if tr:
+                resolved.append(tr)
+        return today_date, resolved

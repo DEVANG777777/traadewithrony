@@ -40,7 +40,12 @@ from app.indicators import (
     normalize_candle_type,
     normalize_timeframe,
 )
-from app.nifty_signals import collect_candidate_pairs, evaluate_nifty_ema9_oi_signals
+from app.nifty_signals import (
+    build_option_chart_signals,
+    collect_candidate_pairs,
+    evaluate_nifty_ema9_oi_signals,
+    resolve_option_trade_from_candles,
+)
 
 logger = logging.getLogger("smartapi_live")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -128,16 +133,13 @@ INDEX_TOKENS = {
 }
 
 
-from app.holidays import is_nse_holiday, is_nse_market_open, is_nse_trading_day
-
-
 def _is_nse_market_open(now_ist: datetime) -> bool:
-    return is_nse_market_open(now_ist)
+    return now_ist.weekday() < 5 and (9, 15) <= (now_ist.hour, now_ist.minute) <= (15, 30)
 
 
 def _strategy_window_state(now_ist: datetime) -> str:
     """Return 09:15 strategy phase: waiting_919 | live_919 | post_920 | off_market."""
-    if is_nse_trading_day(now_ist):
+    if now_ist.weekday() < 5:
         t = (now_ist.hour, now_ist.minute, now_ist.second)
         if (9, 0, 0) <= t < (9, 19, 0):
             return "waiting_919"
@@ -193,8 +195,7 @@ class SmartAPILiveClient:
         self._nifty_oi_thread: Optional[threading.Thread] = None
         self._nifty_sig_cache: Dict[str, Tuple[Tuple, Dict]] = {}
         self._bot_nifty_sig: Optional[Dict] = None
-        self._bot_nifty_5m_sig: Optional[Dict] = None
-        self._bot_nifty_pdh_sig: Optional[Dict] = None
+        self._bot_nifty_sigs: List[Dict] = []
         self._load_nifty_oi_cache()
 
         # Live tick state
@@ -220,11 +221,6 @@ class SmartAPILiveClient:
         self._last_rest_ts: float = 0.0
         self._rate_limit_until: float = 0.0
         self._chart_priority_until: float = 0.0
-        self._last_t2_view_ts: float = 0.0
-        self._last_ws_data_ts: float = 0.0
-        self._pinned_opt_contracts: set[str] = set()
-        self._scrip_loaded_date: str = ""
-        self._scrip_refresh_attempt_ts: float = 0.0
         self._active_symbol: str = "RELIANCE"
         self._active_side: str = "gainer"
         self._prev_day_baselines: Dict[str, Dict] = {}
@@ -267,7 +263,6 @@ class SmartAPILiveClient:
             self._load_strategy_cache()
             self._load_scrip_master()
             self._seed_initial_market_quotes()
-            self._seed_default_strategy_targets()
 
             sws = SmartWebSocketV2(
                 auth_token=auth_token,
@@ -288,13 +283,7 @@ class SmartAPILiveClient:
             self._ws_thread.start()
             _install_log_redaction()
 
-            self._scanner_thread = threading.Thread(
-                target=self._strategy_scanner_loop,
-                daemon=True,
-                name="Strategy-915-Scanner",
-            )
-            self._scanner_thread.start()
-
+            # Terminal 2 removed — skip 236-stock 9:15 scanner daemon for faster, zero rate-limit live feed
             self._nifty_oi_thread = threading.Thread(
                 target=self._nifty_oi_loader_loop,
                 daemon=True,
@@ -346,7 +335,6 @@ class SmartAPILiveClient:
             feed_token = sc.getfeedToken()
             self.smart_api = sc
             self._rate_limit_until = 0.0
-            self._candle_fail_ts.clear()
 
             old_sws = self.sws
             sws = SmartWebSocketV2(
@@ -586,7 +574,6 @@ class SmartAPILiveClient:
             tmp_path.write_bytes(resp.content)
             tmp_path.replace(SCRIP_MASTER_PATH)
             self._parse_raw_scrip_master()
-            self._scrip_loaded_date = datetime.now(IST).date().isoformat()
             logger.info("Background scrip master refresh complete (%d bytes)", len(resp.content))
         except Exception as exc:
             logger.warning("Background scrip master refresh failed: %s", exc)
@@ -598,14 +585,12 @@ class SmartAPILiveClient:
         raw_stale = (not raw_exists) or ((time.time() - SCRIP_MASTER_PATH.stat().st_mtime) >= 12 * 3600)
 
         if self._load_filtered_scrip_cache(today_iso):
-            self._scrip_loaded_date = today_iso
             if raw_stale:
                 threading.Thread(target=self._refresh_scrip_master_bg, daemon=True, name="ScripMaster-Refresh").start()
             return
 
         if raw_exists:
             self._parse_raw_scrip_master()
-            self._scrip_loaded_date = today_iso
             if raw_stale:
                 threading.Thread(target=self._refresh_scrip_master_bg, daemon=True, name="ScripMaster-Refresh").start()
             return
@@ -615,7 +600,6 @@ class SmartAPILiveClient:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         SCRIP_MASTER_PATH.write_bytes(resp.content)
         self._parse_raw_scrip_master()
-        self._scrip_loaded_date = today_iso
 
     def _ingest_market_data_items(self, items: List[Dict]) -> None:
         now = time.time()
@@ -645,18 +629,15 @@ class SmartAPILiveClient:
                 }
 
     def _seed_initial_market_quotes(self) -> None:
-        """Fetch initial LTP + Close + OI snapshot via REST getMarketData (batches of 50)."""
+        """Fetch initial LTP + Close snapshot for core indices & NIFTY Futures only (Terminal 2 removed)."""
         if not self.smart_api:
             return
-        all_nse = [INDEX_TOKENS["NIFTY 50"]["token"], INDEX_TOKENS["BANK NIFTY"]["token"]] + list(self.eq_tokens.values())
-        for i in range(0, len(all_nse), 50):
-            batch = all_nse[i:i + 50]
-            try:
-                res = self.smart_api.getMarketData("FULL", {"NSE": batch})
-                self._ingest_market_data_items((res or {}).get("data", {}).get("fetched", []))
-            except Exception as exc:
-                logger.warning("MarketData NSE batch failed: %s", exc)
-            time.sleep(0.15)
+        core_nse = [INDEX_TOKENS["NIFTY 50"]["token"], INDEX_TOKENS["BANK NIFTY"]["token"]]
+        try:
+            res = self.smart_api.getMarketData("FULL", {"NSE": core_nse})
+            self._ingest_market_data_items((res or {}).get("data", {}).get("fetched", []))
+        except Exception as exc:
+            logger.warning("Core indices MarketData seed failed: %s", exc)
 
         try:
             res = self.smart_api.getMarketData("FULL", {"BSE": [INDEX_TOKENS["SENSEX"]["token"]]})
@@ -724,7 +705,7 @@ class SmartAPILiveClient:
         if not self.sws:
             return
         self._subscribed_tokens.clear()
-        nse_tokens = [INDEX_TOKENS["NIFTY 50"]["token"], INDEX_TOKENS["BANK NIFTY"]["token"]] + list(self.eq_tokens.values())
+        nse_tokens = [INDEX_TOKENS["NIFTY 50"]["token"], INDEX_TOKENS["BANK NIFTY"]["token"]]
         token_groups = [
             {"exchangeType": SmartWebSocketV2.NSE_CM, "tokens": nse_tokens},
             {"exchangeType": SmartWebSocketV2.BSE_CM, "tokens": [INDEX_TOKENS["SENSEX"]["token"]]},
@@ -741,31 +722,9 @@ class SmartAPILiveClient:
         except Exception as exc:
             logger.warning("Core WS subscribe failed: %s", exc)
 
-    def set_pinned_option_contracts(self, names: Iterable[str]) -> None:
-        """Keep open paper-position option strikes subscribed across WS reconnects and restarts."""
-        cleaned = {str(n).strip().upper() for n in (names or []) if str(n).strip()}
-        with self._lock:
-            self._pinned_opt_contracts = cleaned
-
-    def _format_opt_contract_name(self, name: str, strike: float, opt_type: str) -> str:
-        strike_lbl = int(strike) if float(strike).is_integer() else strike
-        exp_tag = str(self.expiry_by_name.get(name, "") or "").strip().upper()
-        if exp_tag:
-            return f"{name} {exp_tag} {strike_lbl} {opt_type}"
-        return f"{name} {strike_lbl} {opt_type}"
-
     def _ensure_option_subscriptions(self, symbol: str) -> None:
         nfo_tokens: List[str] = []
         to_seed: List[str] = []
-
-        # Pinned open paper-trading option contracts (survive restart & relogin)
-        if self._pinned_opt_contracts:
-            for tok, (name, strike, opt_type) in self.token_to_opt.items():
-                if self._format_opt_contract_name(name, strike, opt_type).upper() in self._pinned_opt_contracts:
-                    if tok not in self._subscribed_tokens:
-                        nfo_tokens.append(tok)
-                    if tok not in self._seeded_nfo_tokens and tok not in self._seeding_in_flight:
-                        to_seed.append(tok)
 
         # Nifty ATM + 3 OTM CE & PE
         nifty_ltp = self.quotes.get(INDEX_TOKENS["NIFTY 50"]["token"], {}).get("ltp", 25600.0)
@@ -774,21 +733,6 @@ class SmartAPILiveClient:
             for s in ([n_atm] + n_ce + n_pe):
                 for opt_type in ("CE", "PE"):
                     row = self.nfo_options.get(("NIFTY", s, opt_type))
-                    if row:
-                        tok = str(row["token"])
-                        if tok not in self._subscribed_tokens:
-                            nfo_tokens.append(tok)
-                        if tok not in self._seeded_nfo_tokens and tok not in self._seeding_in_flight:
-                            to_seed.append(tok)
-
-        # Active stock ATM + 3 OTM CE & PE
-        eq_tok = self.eq_tokens.get(symbol)
-        st_ltp = self.quotes.get(eq_tok, {}).get("ltp", 0.0) if eq_tok else 0.0
-        s_atm, s_ce, s_pe = self._get_atm_and_otm_strikes(symbol, st_ltp)
-        if s_atm is not None:
-            for s in ([s_atm] + s_ce + s_pe):
-                for opt_type in ("CE", "PE"):
-                    row = self.nfo_options.get((symbol, s, opt_type))
                     if row:
                         tok = str(row["token"])
                         if tok not in self._subscribed_tokens:
@@ -835,7 +779,6 @@ class SmartAPILiveClient:
             ltp = round(float(ltp_raw) / 100.0, 2) if ltp_raw else float(prev.get("ltp", 0.0))
             if ltp <= 0:
                 return
-            self._last_ws_data_ts = now
             close = round(float(close_raw) / 100.0, 2) if close_raw else float(prev.get("close", ltp))
             prev_c = close or ltp or 1.0
 
@@ -1161,7 +1104,7 @@ class SmartAPILiveClient:
                 return []
             if is_chart and now_locked < self._rate_limit_until:
                 return []
-            min_gap = 0.42 if fast_scan else 0.46
+            min_gap = 0.34 if fast_scan else 0.36
             wait_gap = min_gap - (now_locked - self._last_rest_ts)
             if wait_gap > 0:
                 time.sleep(wait_gap)
@@ -1352,10 +1295,6 @@ class SmartAPILiveClient:
             if not next_item:
                 if self._strategy_dirty_count > 0:
                     self._save_strategy_cache()
-                # Skip T2 option candle prefetching when nobody has viewed Terminal 2 recently
-                if (time.time() - self._last_t2_view_ts) > 60.0:
-                    self._stop_event.wait(2.0)
-                    continue
                 # When 9:15 scanner is caught up, prefetch ATM Option candles for ★/★★ & Top 15 rows
                 pref = None
                 with self._lock:
@@ -1738,7 +1677,7 @@ class SmartAPILiveClient:
             now_locked = time.time()
             if now_locked < self._rate_limit_until or now_locked < self._chart_priority_until:
                 return {}
-            wait_gap = 0.55 - (now_locked - self._last_rest_ts)
+            wait_gap = 0.48 - (now_locked - self._last_rest_ts)
             if wait_gap > 0:
                 time.sleep(wait_gap)
             self._last_rest_ts = time.time()
@@ -1781,20 +1720,12 @@ class SmartAPILiveClient:
         last_exp = ""
         while not self._stop_event.is_set():
             now = time.time()
-            now_ist = datetime.now(IST)
-            today_iso = now_ist.date().isoformat()
-            # Daily expiry rollover check: only mark _scrip_loaded_date inside _refresh_scrip_master_bg() on success; retry every 5m on failure
-            if today_iso != self._scrip_loaded_date and self._scrip_loaded_date and (now - self._scrip_refresh_attempt_ts) >= 300.0:
-                self._scrip_refresh_attempt_ts = now
-                threading.Thread(target=self._refresh_scrip_master_bg, daemon=True, name="ScripMaster-Rollover").start()
-            market_open = _is_nse_market_open(now_ist)
-            # ALWAYS evaluate live Nifty 5m & 15m PDH/PDL bot signals from RAM even during REST rate-limit backoff
-            if market_open:
-                self._refresh_nifty_signal_bg()
             if now < self._chart_priority_until or now < self._rate_limit_until:
                 self._stop_event.wait(0.6)
                 continue
 
+            now_ist = datetime.now(IST)
+            market_open = _is_nse_market_open(now_ist)
             ttl = 180.0 if market_open else 43200.0
             with self._lock:
                 # Continuously capture live 1m 3-OTM NIFTY OI & keep moving strikes subscribed even when on Terminal 2
@@ -1823,6 +1754,9 @@ class SmartAPILiveClient:
                                 next_tok = str(row["token"])
                                 break
 
+            if market_open:
+                self._refresh_nifty_signal_bg()
+
             if not next_pair or not next_tok:
                 if dirty_count > 0 and last_exp:
                     self._save_nifty_oi_cache(last_exp)
@@ -1844,128 +1778,172 @@ class SmartAPILiveClient:
                 self._stop_event.wait(0.9)
 
     def _refresh_nifty_signal_bg(self) -> None:
-        """Compute the 3 proven NIFTY bot signals independently of UI Price View filters:
-        1) 15m PDH/PDL Breakout (feeds both nifty_pdh_50 and nifty_pdh_75)
-        2) 5m 9EMA + Vol(>prev 2) + RSI(14) (feeds nifty_signal)
-        """
+        """Keep Strategy A 1m Nifty bot signal fresh using futures volume, isolated from UI Price View cache."""
         try:
             now_ist = datetime.now(IST)
             if not _is_nse_market_open(now_ist):
                 return
-            today_iso = now_ist.date().isoformat()
             n_tok = INDEX_TOKENS["NIFTY 50"]["token"]
             with self._lock:
                 nifty_ltp = float(self.quotes.get(n_tok, {}).get("ltp") or 0.0)
                 fut_tok = self.nifty_fut_token
             if nifty_ltp <= 0:
                 return
-
-            # 1) 5m Nifty + Futures volume -> 9EMA + Vol(>prev 2) + RSI(14) signal (1:2 RR, matching 41d backtest)
-            from app.indicators import compute_ema, compute_rsi
-            c5 = [dict(c) for c in self._get_candles("NSE", n_tok, "5m", nifty_ltp, blocking=False)]
-            if fut_tok and c5:
-                fut5 = self._get_candles("NFO", fut_tok, "5m", nifty_ltp, blocking=False)
-                f_vol5 = {c["time"]: int(c.get("volume") or 0) for c in fut5}
-                for c in c5:
+            # Fetch/read candles + Nifty Futures volume outside lock so UI cache & volume stay accurate
+            candles = [dict(c) for c in self._get_candles("NSE", n_tok, "1m", nifty_ltp, blocking=False)]
+            if not candles:
+                return
+            if fut_tok:
+                fut_candles = self._get_candles("NFO", fut_tok, "1m", nifty_ltp, blocking=False)
+                fut_vol = {c["time"]: int(c.get("volume") or 0) for c in fut_candles}
+                for c in candles:
                     if not c.get("volume"):
-                        c["volume"] = f_vol5.get(c["time"], 0)
-            sig_5m = None
-            if len(c5) >= 20:
-                closes = [float(c["close"]) for c in c5]
-                ema9 = compute_ema(closes, 9)
-                rsi14 = compute_rsi(closes, 14)
-                dts5 = [datetime.fromtimestamp(int(c["time"]), tz=IST) for c in c5]
-                # Check last closed candle (index -2) during live market
-                i = len(c5) - 2
-                if (
-                    i >= 2
-                    and dts5[i].date().isoformat() == today_iso
-                    and dts5[i - 1].date().isoformat() == today_iso
-                    and dts5[i - 2].date().isoformat() == today_iso
-                    and (9, 20) <= (dts5[i].hour, dts5[i].minute) < (14, 45)
-                    and ema9[i] is not None
-                    and rsi14[i] is not None
-                ):
-                    v = float(c5[i].get("volume") or 0)
-                    if v > 0 and v > float(c5[i - 1].get("volume") or 0) and v > float(c5[i - 2].get("volume") or 0):
-                        o, h, l, cl = float(c5[i]["open"]), float(c5[i]["high"]), float(c5[i]["low"]), float(c5[i]["close"])
-                        e, r = float(ema9[i]), float(rsi14[i])
-                        if cl > o and o < e and cl > e and r > 50.0:
-                            risk = cl - (l - 5.0)
-                            if risk > 0:
-                                sig_5m = {
-                                    "side": "LONG",
-                                    "outcome": "ACTIVE",
-                                    "entry_time": int(c5[i]["time"]) + 300,
-                                    "bar_time": int(c5[i]["time"]),
-                                    "entry": round(cl, 2),
-                                    "sl": round(l - 5.0, 2),
-                                    "target": round(cl + 2.0 * risk, 2),
-                                }
-                        elif cl < o and o > e and cl < e and r < 50.0:
-                            risk = (h + 5.0) - cl
-                            if risk > 0:
-                                sig_5m = {
-                                    "side": "SHORT",
-                                    "outcome": "ACTIVE",
-                                    "entry_time": int(c5[i]["time"]) + 300,
-                                    "bar_time": int(c5[i]["time"]),
-                                    "entry": round(cl, 2),
-                                    "sl": round(h + 5.0, 2),
-                                    "target": round(cl - 2.0 * risk, 2),
-                                }
-
-            # 2) 15m Nifty -> PDH / PDL Breakout (09:25-13:30 IST, matching 61d backtest)
-            c15 = [dict(c) for c in self._get_candles("NSE", n_tok, "15m", nifty_ltp, blocking=False)]
-            sig_pdh = None
-            if len(c15) >= 10:
-                by_day: Dict[str, List[Dict]] = {}
-                for bar in c15:
-                    dk = datetime.fromtimestamp(int(bar["time"]), tz=IST).date().isoformat()
-                    by_day.setdefault(dk, []).append(bar)
-                dks = sorted(by_day.keys())
-                if today_iso in by_day and dks.index(today_iso) >= 1:
-                    prev_dk = dks[dks.index(today_iso) - 1]
-                    prev_bars = by_day[prev_dk]
-                    pdh = max(float(b["high"]) for b in prev_bars)
-                    pdl = min(float(b["low"]) for b in prev_bars)
-                    today_bars = by_day[today_iso]
-                    # Evaluate only closed 15m bars today (exclude currently forming last bar; 13:15 bar closes at 13:30 cutoff)
-                    for bar in today_bars[:-1]:
-                        bdt = datetime.fromtimestamp(int(bar["time"]), tz=IST)
-                        if not ((9, 25) <= (bdt.hour, bdt.minute) <= (13, 15)):
-                            continue
-                        cl, op = float(bar["close"]), float(bar["open"])
-                        if cl > pdh and op <= pdh:
-                            sig_pdh = {
-                                "side": "LONG",
-                                "outcome": "ACTIVE",
-                                "entry_time": int(bar["time"]) + 900,
-                                "bar_time": int(bar["time"]),
-                                "entry": round(cl, 2),
-                                "pdh": round(pdh, 2),
-                                "pdl": round(pdl, 2),
-                            }
-                            break
-                        if cl < pdl and op >= pdl:
-                            sig_pdh = {
-                                "side": "SHORT",
-                                "outcome": "ACTIVE",
-                                "entry_time": int(bar["time"]) + 900,
-                                "bar_time": int(bar["time"]),
-                                "entry": round(cl, 2),
-                                "pdh": round(pdh, 2),
-                                "pdl": round(pdl, 2),
-                            }
-                            break
-
-            # PDH/PDL stopped per user request; keep only Strategy A (5m Nifty 9EMA+Vol+RSI)
+                        c["volume"] = fut_vol.get(c["time"], 0)
             with self._lock:
-                self._bot_nifty_5m_sig = sig_5m
-                self._bot_nifty_pdh_sig = None
-                self._bot_nifty_sig = sig_5m
+                live_oc = self._build_4col_option_chain("NIFTY", nifty_ltp)
+            oi_by_time, oi_status = self._build_nifty_oi_by_time(candles, "1m", live_oc)
+            sigs = evaluate_nifty_ema9_oi_signals(
+                candles,
+                oi_by_time,
+                timeframe="1m",
+                is_market_open=True,
+                oi_status=oi_status,
+                view_dir="auto",
+                view_target=None,
+            )
+            with self._lock:
+                active_list = list(sigs.get("active_trades") or [])
+                if not active_list and sigs.get("active_trade"):
+                    active_list = [sigs["active_trade"]]
+                enriched_active: List[Dict] = []
+                to_seed: List[str] = []
+                to_sub: List[str] = []
+                for sig_item in active_list:
+                    d_sig = dict(sig_item)
+                    ot = "CE" if str(d_sig.get("side", "")).upper() == "LONG" else "PE"
+                    ref_px = float(d_sig.get("entry") or nifty_ltp)
+                    itm_st, meta = self._resolve_nifty_itm_meta(ref_px, ot)
+                    if meta and meta.get("token"):
+                        tok = str(meta["token"])
+                        if tok not in self._seeded_nfo_tokens and tok not in self._seeding_in_flight:
+                            to_seed.append(tok)
+                        if tok not in self._subscribed_tokens:
+                            to_sub.append(tok)
+                        o_ltp = float(self.quotes.get(tok, {}).get("ltp") or 0.0)
+                        s_lbl = int(itm_st) if float(itm_st).is_integer() else itm_st
+                        c_name = f"NIFTY {s_lbl} {ot}"
+                        ls = int(self.lotsize_by_name.get("NIFTY", 65) or 65)
+                        d_sig["opt_contract"] = c_name
+                        d_sig["opt_strike"] = float(itm_st)
+                        d_sig["opt_type"] = ot
+                        d_sig["opt_lot_size"] = ls
+                        d_sig["_opt_tok"] = tok
+                        d_sig["_opt_ltp"] = o_ltp
+                    enriched_active.append(d_sig)
+                if to_seed or to_sub:
+                    self._ensure_nfo_tokens_seeded_and_subscribed(to_seed, to_sub)
+
+            # Enrich each active signal with ITM option candle Entry / SL (SL minute low) / 1:1.5 Target
+            final_active: List[Dict] = []
+            opt_candle_cache: Dict[str, List[Dict]] = {}
+            for d_sig in enriched_active:
+                tok = d_sig.pop("_opt_tok", "")
+                o_ltp = float(d_sig.pop("_opt_ltp", 0.0) or 0.0)
+                if tok:
+                    if tok not in opt_candle_cache:
+                        opt_candle_cache[tok] = self._get_candles("NFO", tok, "1m", o_ltp, blocking=False)
+                    resolved = resolve_option_trade_from_candles(
+                        d_sig, opt_candle_cache[tok],
+                        d_sig.get("opt_contract", ""), float(d_sig.get("opt_strike") or 0.0),
+                        str(d_sig.get("opt_type") or "CE"),
+                        lot_size=int(d_sig.get("opt_lot_size") or 65),
+                        auto_sq_hhmm=(15, 15),
+                        is_market_open=True,
+                    )
+                    if resolved:
+                        d_sig["opt_entry"] = resolved["entry_price"]
+                        d_sig["opt_sl"] = resolved["sl_price"]
+                        d_sig["opt_target"] = resolved["target_price"]
+                        d_sig["opt_risk_pts"] = resolved["risk_pts"]
+                        d_sig["opt_risk_rs"] = resolved["risk_rs"]
+                        d_sig["opt_reason"] = resolved["signal_reason"]
+                final_active.append(d_sig)
+
+            with self._lock:
+                self._bot_nifty_sigs = final_active
+                self._bot_nifty_sig = dict(final_active[-1]) if final_active else None
         except Exception as exc:
             logger.warning("Background Nifty signal refresh failed: %s", _redact_secrets(str(exc)))
+
+    def _resolve_nifty_itm_meta(self, spot_price: float, opt_type: str) -> Tuple[float, Dict]:
+        """Return (itm_strike, option_meta) for 1-step ITM NIFTY option (ATM-50 CE, ATM+50 PE)."""
+        if spot_price <= 0 or "NIFTY" not in self.strikes_by_name:
+            return 0.0, {}
+        n_atm, _nc, _np = self._get_atm_and_otm_strikes("NIFTY", spot_price)
+        if n_atm is None:
+            return 0.0, {}
+        itm_target = float(n_atm) - 50.0 if opt_type == "CE" else float(n_atm) + 50.0
+        meta = self.nfo_options.get(("NIFTY", itm_target, opt_type))
+        if meta:
+            return itm_target, meta
+        # Fallback to ATM if ITM strike is absent
+        meta_atm = self.nfo_options.get(("NIFTY", float(n_atm), opt_type))
+        return float(n_atm), (meta_atm or {})
+
+    def build_today_nifty_itm_option_trades(self, auto_sq_hhmm: Tuple[int, int] = (15, 15)) -> Tuple[str, List[Dict]]:
+        """Replay all today's Nifty 1m signals onto their real ITM option 1m candles (SL minute low, 1:1.5 RR)."""
+        now_ist = datetime.now(IST)
+        market_open = _is_nse_market_open(now_ist)
+        n_tok = INDEX_TOKENS["NIFTY 50"]["token"]
+        with self._lock:
+            nifty_ltp = float(self.quotes.get(n_tok, {}).get("ltp") or 0.0)
+            fut_tok = self.nifty_fut_token
+        candles = [dict(c) for c in self._get_candles("NSE", n_tok, "1m", nifty_ltp, blocking=True)]
+        if not candles:
+            return now_ist.date().isoformat(), []
+        if fut_tok:
+            fut_candles = self._get_candles("NFO", fut_tok, "1m", nifty_ltp, blocking=True)
+            fut_vol = {c["time"]: int(c.get("volume") or 0) for c in fut_candles}
+            for c in candles:
+                if not c.get("volume"):
+                    c["volume"] = fut_vol.get(c["time"], 0)
+        with self._lock:
+            live_oc = self._build_4col_option_chain("NIFTY", nifty_ltp or float(candles[-1]["close"]))
+        oi_by_time, oi_status = self._build_nifty_oi_by_time(candles, "1m", live_oc)
+        sigs = evaluate_nifty_ema9_oi_signals(
+            candles,
+            oi_by_time,
+            timeframe="1m",
+            is_market_open=market_open,
+            oi_status=oi_status,
+            view_dir="auto",
+            view_target=None,
+        )
+        today_date = str((sigs.get("stats") or {}).get("today_date") or now_ist.date().isoformat())
+        sig_list = list(sigs.get("signals") or [])
+        opt_candles_map: Dict[str, List[Dict]] = {}
+        resolved_trades: List[Dict] = []
+        for sig in sig_list:
+            ot = "CE" if str(sig.get("side", "")).upper() == "LONG" else "PE"
+            spot_ref = float(sig.get("entry") or nifty_ltp)
+            with self._lock:
+                itm_st, meta = self._resolve_nifty_itm_meta(spot_ref, ot)
+                tok = str(meta.get("token") or "") if meta else ""
+                o_ltp = float(self.quotes.get(tok, {}).get("ltp") or 0.0) if tok else 0.0
+                ls = int(self.lotsize_by_name.get("NIFTY", 65) or 65)
+            if not tok:
+                continue
+            if tok not in opt_candles_map:
+                opt_candles_map[tok] = self._get_candles("NFO", tok, "1m", o_ltp, blocking=True)
+            s_lbl = int(itm_st) if float(itm_st).is_integer() else itm_st
+            c_name = f"NIFTY {s_lbl} {ot}"
+            tr = resolve_option_trade_from_candles(
+                sig, opt_candles_map[tok], c_name, float(itm_st), ot,
+                lot_size=ls, auto_sq_hhmm=auto_sq_hhmm, is_market_open=market_open,
+            )
+            if tr:
+                resolved_trades.append(tr)
+        return today_date, resolved_trades
 
     def _build_nifty_oi_by_time(
         self,
@@ -2267,29 +2245,9 @@ class SmartAPILiveClient:
         nifty_view_dir: str = "auto",
         nifty_view_target: float = 0.0,
     ) -> Dict:
-        t_str = str(terminal)
-        term_norm = "3" if t_str == "3" else ("1" if t_str == "1" else ("2" if t_str == "2" else "all"))
+        term_norm = "1" if str(terminal) == "1" else ("2" if str(terminal) == "2" else "all")
         need_t1 = term_norm in ("1", "all")
         need_t2 = term_norm in ("2", "all")
-        if need_t2:
-            self._last_t2_view_ts = time.time()
-        if term_norm == "3":
-            with self._lock:
-                idx_hdr_fast = []
-                for name in ("NIFTY 50", "BANK NIFTY", "SENSEX"):
-                    q = self.quotes.get(INDEX_TOKENS[name]["token"], {"ltp": 0.0, "change": 0.0, "pct": 0.0})
-                    idx_hdr_fast.append({"symbol": name, "ltp": q["ltp"], "change": q["change"], "pct": q["pct"]})
-                ws_age = (time.time() - self._last_ws_data_ts) if self._last_ws_data_ts > 0 else 9999.0
-                stale_ws = (not self.connected) or (is_nse_market_open(datetime.now(IST)) and ws_age > 15.0)
-            return {
-                "timestamp": int(time.time()),
-                "mode": "live",
-                "mode_label": "ANGEL ONE SMARTAPI LIVE",
-                "terminal": "3",
-                "indices_header": idx_hdr_fast,
-                "status_message": self.status_message,
-                "stale_ws": stale_ws,
-            }
         n_tf = normalize_timeframe(nifty_tf)
         n_ct = normalize_candle_type(nifty_candle_type)
         no_tf = normalize_timeframe(nifty_opt_tf)
@@ -2477,9 +2435,9 @@ class SmartAPILiveClient:
                     n_opt_ref_spot = float(nifty_q["ltp"])
 
                 n_opt_type = "CE" if n_opt_side == "LONG" else "PE"
-                n_opt_atm, _, _ = self._get_atm_and_otm_strikes("NIFTY", n_opt_ref_spot)
-                n_opt_row = self.nfo_options.get(("NIFTY", n_opt_atm, n_opt_type), {}) if n_opt_atm is not None else {}
-                n_opt_tok = str(n_opt_row.get("token", ""))
+                n_opt_atm, n_opt_row = self._resolve_nifty_itm_meta(n_opt_ref_spot, n_opt_type)
+                n_opt_atm = n_opt_atm if n_opt_atm > 0 else None
+                n_opt_tok = str(n_opt_row.get("token", "")) if n_opt_row else ""
                 n_opt_q = dict(self.quotes.get(n_opt_tok, {"ltp": 0.0, "change": 0.0, "pct": 0.0})) if n_opt_tok else n_opt_q
 
                 if n_opt_tok and n_opt_tok not in self._subscribed_tokens and self.sws and self._ws_open:
@@ -2522,6 +2480,21 @@ class SmartAPILiveClient:
                     f"NIFTY {int(n_opt_atm) if n_opt_atm == int(n_opt_atm) else n_opt_atm:,} {n_opt_type}"
                     if n_opt_atm is not None else "No Data"
                 )
+                n_ls = int(self.lotsize_by_name.get("NIFTY", 65) or 65)
+                nifty_opt_sigs = (
+                    build_option_chart_signals(
+                        nifty_sigs,
+                        nifty_opt_candles,
+                        contract_name=n_contract_label,
+                        strike=float(n_opt_atm or 0),
+                        opt_type=n_opt_type,
+                        lot_size=n_ls,
+                        timeframe=no_tf,
+                        is_market_open=_is_nse_market_open(now_ist),
+                    )
+                    if (n_opt_tok and nifty_opt_candles and nifty_sigs)
+                    else None
+                )
                 nifty_atm_option_payload = {
                     "has_data": bool(n_opt_tok and nifty_opt_candles),
                     "symbol": "NIFTY",
@@ -2531,12 +2504,14 @@ class SmartAPILiveClient:
                     "signal_side": n_opt_side,
                     "signal_source": n_opt_source,
                     "strike": n_opt_atm or 0,
+                    "lot_size": n_ls,
                     "ltp": n_opt_q.get("ltp", 0.0),
                     "change": n_opt_q.get("change", 0.0),
                     "pct": n_opt_q.get("pct", 0.0),
                     "timeframe": no_tf,
                     "candle_type": no_ct,
                     "chart": nifty_opt_enriched,
+                    "signals": nifty_opt_sigs,
                 }
 
         with self._lock:
@@ -2699,10 +2674,7 @@ class SmartAPILiveClient:
         """Pure-RAM read-only feed for Paper Trading Auto-Bot (ZERO REST or broker calls)."""
         now_ist = datetime.now(IST)
         today_iso = now_ist.date().isoformat()
-        holiday_today = is_nse_holiday(now_ist)
         market_open = _is_nse_market_open(now_ist)
-        feed_age_sec = round((time.time() - self._last_ws_data_ts), 1) if self._last_ws_data_ts > 0 else 9999.0
-        feed_stale = bool(market_open and self._last_ws_data_ts > 0 and feed_age_sec > 15.0)
         stock_ltps: Dict[str, float] = {}
         stock_options: Dict[str, Dict] = {}
         nifty_options: Dict[str, Dict] = {}
@@ -2714,18 +2686,16 @@ class SmartAPILiveClient:
             n_tok = INDEX_TOKENS["NIFTY 50"]["token"]
             nifty_ltp = float(self.quotes.get(n_tok, {}).get("ltp") or 0.0)
 
-            for sym, tok in self.eq_tokens.items():
-                ltp = float(self.quotes.get(tok, {}).get("ltp") or 0.0)
-                if ltp > 0:
-                    stock_ltps[sym] = ltp
-
-            # Index live option quotes by expiry-tagged contract name (prevents weekly rollover mismatch!)
+            # Index live NIFTY option quotes by contract name for exact open-position LTP tracking (T2 removed)
             for tok, (name, strike, opt_type) in self.token_to_opt.items():
+                if name != "NIFTY":
+                    continue
                 q_ltp = float(self.quotes.get(tok, {}).get("ltp") or 0.0)
                 if q_ltp <= 0:
                     continue
-                c_name = self._format_opt_contract_name(name, strike, opt_type)
-                ls = int(self.lotsize_by_name.get(name, 65 if name == "NIFTY" else 1) or 1)
+                strike_lbl = int(strike) if float(strike).is_integer() else strike
+                c_name = f"{name} {strike_lbl} {opt_type}"
+                ls = int(self.lotsize_by_name.get(name, 65) or 65)
                 stock_options[f"CONTRACT:{c_name}"] = {
                     "contract_name": c_name,
                     "strike": float(strike),
@@ -2734,103 +2704,60 @@ class SmartAPILiveClient:
                     "lot_size": ls,
                 }
 
-            # Nifty ATM CE / PE
+            # Nifty ITM CE (ATM-50) / PE (ATM+50)
             if nifty_ltp > 0 and "NIFTY" in self.strikes_by_name:
-                n_atm, _nc, _np = self._get_atm_and_otm_strikes("NIFTY", nifty_ltp)
-                if n_atm is not None:
-                    n_ls = int(self.lotsize_by_name.get("NIFTY", 65) or 65)
-                    for ot in ("CE", "PE"):
-                        meta = self.nfo_options.get(("NIFTY", n_atm, ot))
-                        if meta:
-                            o_ltp = float(self.quotes.get(meta["token"], {}).get("ltp") or 0.0)
-                            if o_ltp > 0:
-                                c_name = self._format_opt_contract_name("NIFTY", n_atm, ot)
-                                nifty_options[ot] = {
-                                    "contract_name": c_name,
-                                    "strike": float(n_atm),
-                                    "option_type": ot,
-                                    "ltp": o_ltp,
-                                    "lot_size": n_ls,
-                                }
-
-            # Nifty bot signals strictly from isolated slots (5m 9EMA+Vol+RSI and 15m PDH/PDL)
-            nifty_5m_signal = dict(self._bot_nifty_5m_sig) if isinstance(self._bot_nifty_5m_sig, dict) else None
-            nifty_pdh_signal = dict(self._bot_nifty_pdh_sig) if isinstance(self._bot_nifty_pdh_sig, dict) else None
-            nifty_signal = nifty_5m_signal
-
-            # Strategy ★ / ★★ matches from RAM cache for today (strict ISO date comparison)
-            for (sym, _tf, side_k), (_ts, strat) in self._strategy_cache.items():
-                if not isinstance(strat, dict) or not strat.get("matched"):
-                    continue
-                f_iso = str(strat.get("first_date_iso") or "")
-                if not f_iso and strat.get("first_time"):
-                    try:
-                        f_iso = datetime.fromtimestamp(int(strat["first_time"]), tz=IST).date().isoformat()
-                    except Exception:
-                        f_iso = ""
-                if f_iso != today_iso:
-                    continue
-                ltp_s = stock_ltps.get(sym, 0.0)
-                if ltp_s <= 0:
-                    continue
-                side_eval = str(strat.get("side") or side_k or "gainer")
-                oi_ok = self._eval_stock_otm3_oi(sym, ltp_s, side_eval)[0]
-                stars = 2 if oi_ok else 1
-                prev = stock_matches_map.get(sym)
-                if prev is None or stars > int(prev.get("stars") or 0):
-                    stock_matches_map[sym] = {
-                        "symbol": sym,
-                        "side": side_eval,
-                        "stars": stars,
-                        "ltp": ltp_s,
-                    }
-
-            # Resolve ATM option quotes for matched stocks (+ auto-seed/subscribe for unattended Option-mode bot)
-            atm_seed: List[str] = []
-            atm_sub: List[str] = []
-            for sym, m in stock_matches_map.items():
-                if sym not in self.strikes_by_name:
-                    continue
-                atm_s, _ce, _pe = self._get_atm_and_otm_strikes(sym, m["ltp"])
-                if atm_s is None:
-                    continue
-                s_lbl = int(atm_s) if float(atm_s).is_integer() else atm_s
-                ls = int(self.lotsize_by_name.get(sym, 1) or 1)
+                n_ls = int(self.lotsize_by_name.get("NIFTY", 65) or 65)
+                itm_seed: List[str] = []
+                itm_sub: List[str] = []
                 for ot in ("CE", "PE"):
-                    meta = self.nfo_options.get((sym, atm_s, ot))
-                    if not meta:
-                        continue
-                    tok = str(meta.get("token") or "")
-                    if tok:
+                    itm_st, meta = self._resolve_nifty_itm_meta(nifty_ltp, ot)
+                    if meta and meta.get("token"):
+                        tok = str(meta["token"])
                         if tok not in self._seeded_nfo_tokens and tok not in self._seeding_in_flight:
-                            atm_seed.append(tok)
+                            itm_seed.append(tok)
                         if tok not in self._subscribed_tokens:
-                            atm_sub.append(tok)
-                    o_ltp = float(self.quotes.get(tok, {}).get("ltp") or 0.0)
-                    if o_ltp > 0:
-                        c_name = f"{sym} {s_lbl} {ot}"
-                        stock_options[f"{sym}:{ot}"] = {
-                            "contract_name": c_name,
-                            "strike": float(atm_s),
-                            "option_type": ot,
-                            "ltp": o_ltp,
-                            "lot_size": ls,
-                        }
-            if atm_seed or atm_sub:
-                self._ensure_nfo_tokens_seeded_and_subscribed(atm_seed, atm_sub)
+                            itm_sub.append(tok)
+                        o_ltp = float(self.quotes.get(tok, {}).get("ltp") or 0.0)
+                        if o_ltp > 0:
+                            n_strike_lbl = int(itm_st) if float(itm_st).is_integer() else itm_st
+                            c_name = f"NIFTY {n_strike_lbl} {ot}"
+                            nifty_options[ot] = {
+                                "contract_name": c_name,
+                                "strike": float(itm_st),
+                                "option_type": ot,
+                                "ltp": o_ltp,
+                                "lot_size": n_ls,
+                            }
+                if itm_seed or itm_sub:
+                    self._ensure_nfo_tokens_seeded_and_subscribed(itm_seed, itm_sub)
+
+            # Nifty signals strictly from isolated bot signal slot (supports concurrent/overlapping trades)
+            nifty_signals_active: List[Dict] = []
+            if self._bot_nifty_sigs:
+                nifty_signals_active = [dict(x) for x in self._bot_nifty_sigs]
+                nifty_signal = dict(nifty_signals_active[-1])
+            elif isinstance(self._bot_nifty_sig, dict):
+                nifty_signal = dict(self._bot_nifty_sig)
+                nifty_signals_active = [nifty_signal]
+            else:
+                sig_entry = self._nifty_sig_cache.get("1m")
+                if sig_entry and isinstance(sig_entry[1], dict):
+                    act_list = sig_entry[1].get("active_trades") or []
+                    if act_list:
+                        nifty_signals_active = [dict(x) for x in act_list]
+                        nifty_signal = dict(nifty_signals_active[-1])
+                    elif sig_entry[1].get("active_trade"):
+                        nifty_signal = dict(sig_entry[1]["active_trade"])
+                        nifty_signals_active = [nifty_signal]
 
         return {
             "mode": "live",
             "market_open": market_open,
-            "is_holiday": holiday_today,
-            "feed_stale": feed_stale,
-            "feed_age_sec": feed_age_sec,
             "nifty_ltp": nifty_ltp,
             "nifty_options": nifty_options,
             "nifty_signal": nifty_signal,
-            "nifty_5m_signal": nifty_5m_signal,
-            "nifty_pdh_signal": nifty_pdh_signal,
+            "nifty_signals_active": nifty_signals_active,
             "stock_ltps": stock_ltps,
             "stock_options": stock_options,
-            "stock_matches": list(stock_matches_map.values()),
+            "stock_matches": [],
         }

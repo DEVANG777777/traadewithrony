@@ -7,10 +7,6 @@
   let _lastState = null;
   let _filterAcc = "all";
   let _editingAccId = null;
-  let _sigAccounts = "";
-  let _sigPositions = "";
-  let _sigTrades = "";
-  let _sigEvents = "";
 
   const fmtINR = (val) =>
     Number(val || 0).toLocaleString("en-IN", {
@@ -35,7 +31,7 @@
 
   const MODE_LABEL = {
     spot: "Spot",
-    option: "ATM Opt",
+    option: "ITM Opt",
     both: "Spot + Opt",
   };
 
@@ -86,7 +82,7 @@
       if (amtEl) amtEl.textContent = fmtSignedINR(n);
       if (subEl) subEl.textContent = subText;
     };
-    const startCap = Number(s.total_starting || 300000);
+    const startCap = Number(s.total_starting || 50000);
     const totalPnl = Number(s.total_pnl || 0);
     const totalPct = startCap > 0 ? (totalPnl / startCap) * 100 : 0;
     const pctSign = totalPct > 0 ? "+" : "";
@@ -131,26 +127,16 @@
     }
     if (badge) {
       if (m.mode === "simulation") {
-        badge.textContent = "SIM AUTO-BOT ACTIVE (Demo Option Pricing)";
+        badge.textContent = "SIM AUTO-BOT ACTIVE (Demo Feed)";
         badge.className = "paper-status-pill sim";
-      } else if (m.feed_stale) {
-        badge.textContent = `WS FEED STALE (${Math.round(m.feed_age_sec || 0)}s) — Auto-Bot Paused`;
-        badge.className = "paper-status-pill closed";
-        badge.style.background = "#fee2e2";
-        badge.style.color = "#991b1b";
-        badge.style.borderColor = "#f87171";
-      } else if (m.is_holiday) {
-        badge.textContent = "NSE Market Holiday — Auto-Bot Armed for Next Session";
-        badge.className = "paper-status-pill closed";
-        badge.style.cssText = "";
       } else if (m.market_open) {
-        badge.textContent = `LIVE MARKET • ★${m.stock_match_count || 0} • ★★${m.dstar_match_count || 0}`;
+        badge.textContent = m.has_nifty_signal
+          ? "LIVE MARKET • T1 Nifty Signal ACTIVE"
+          : "LIVE MARKET • Waiting for T1 Nifty Signal";
         badge.className = "paper-status-pill live";
-        badge.style.cssText = "";
       } else {
         badge.textContent = "Market Closed — Auto-Bot Armed for Next Session";
         badge.className = "paper-status-pill closed";
-        badge.style.cssText = "";
       }
     }
 
@@ -161,21 +147,17 @@
   function renderAccounts(data) {
     const grid = document.getElementById("paper-accounts-grid");
     if (!grid) return;
-    const accounts = data.accounts || [];
-    const sig = JSON.stringify([_filterAcc, accounts.map((a) => [
-      a.account_id, a.enabled, a.trade_mode, a.option_lots, a.spot_sl_pct, a.spot_target_pct,
-      a.entry_cutoff_time, a.trailing_sl, a.kill_switched_today, a.total_pnl,
-      a.cash_balance, a.invested, a.unrealized_pnl, a.realized_pnl, a.win_rate,
-      a.wins, a.closed_count, a.max_drawdown, a.total_charges,
-    ])]);
-    if (sig === _sigAccounts) return;
-    _sigAccounts = sig;
     grid.innerHTML = "";
+    const accounts = data.accounts || [];
+    const colCls = accounts.length === 1
+      ? "col-12 d-flex"
+      : (accounts.length === 2 ? "col-12 col-lg-6 d-flex" : "col-12 col-lg-4 d-flex");
     accounts.forEach((acc) => {
-      const col = el("div", "col-12 col-lg-4 d-flex");
+      const col = el("div", colCls);
       const totP = Number(acc.total_pnl || 0);
       const accTone = totP > 0.005 ? " acc-profit" : (totP < -0.005 ? " acc-loss" : "");
-      const card = el("div", `card paper-acc-card w-100${accTone}${_filterAcc === acc.account_id ? " selected" : ""}`);
+      const singleCls = accounts.length === 1 ? " single-strategy" : "";
+      const card = el("div", `card paper-acc-card w-100${singleCls}${accTone}${_filterAcc === acc.account_id ? " selected" : ""}`);
       card.dataset.accountId = acc.account_id;
 
       // Header row
@@ -212,7 +194,6 @@
       if (acc.trade_mode === "spot" || acc.trade_mode === "both") {
         metaRow.appendChild(el("span", "paper-tag", `₹${Number(acc.per_trade_capital).toLocaleString("en-IN")}/tr • SL ${acc.spot_sl_pct}% / Tgt ${acc.spot_target_pct}%`));
       }
-      metaRow.appendChild(el("span", `paper-tag${acc.trailing_sl ? " mode" : ""}`, acc.trailing_sl ? "TSL ON (+1R BE)" : "TSL OFF"));
       if (acc.kill_switched_today) {
         metaRow.appendChild(el("span", "paper-tag danger", "Daily Loss Limit Hit"));
       }
@@ -244,12 +225,15 @@
 
       // Actions
       const acts = el("div", "paper-acc-actions");
-      const filterBtn = el("button", `paper-btn-sm${_filterAcc === acc.account_id ? " active" : ""}`, _filterAcc === acc.account_id ? "Showing This" : "Filter Trades");
-      filterBtn.type = "button";
-      filterBtn.addEventListener("click", () => {
-        _filterAcc = _filterAcc === acc.account_id ? "all" : acc.account_id;
-        if (_lastState) renderAll(_lastState);
-      });
+      if (accounts.length > 1) {
+        const filterBtn = el("button", `paper-btn-sm${_filterAcc === acc.account_id ? " active" : ""}`, _filterAcc === acc.account_id ? "Showing This" : "Filter Trades");
+        filterBtn.type = "button";
+        filterBtn.addEventListener("click", () => {
+          _filterAcc = _filterAcc === acc.account_id ? "all" : acc.account_id;
+          if (_lastState) renderAll(_lastState);
+        });
+        acts.appendChild(filterBtn);
+      }
 
       const cfgBtn = el("button", "paper-btn-sm", "Settings");
       cfgBtn.type = "button";
@@ -272,7 +256,6 @@
         }
       });
 
-      acts.appendChild(filterBtn);
       acts.appendChild(cfgBtn);
       acts.appendChild(resetBtn);
       card.appendChild(acts);
@@ -295,17 +278,11 @@
     const accMap = accountShortMap(data);
     const rows = (data.positions || []).filter((p) => _filterAcc === "all" || p.account_id === _filterAcc);
     if (cntEl) cntEl.textContent = String(rows.length);
-    const sig = JSON.stringify([_filterAcc, rows.map((p) => [
-      p.id, p.current_ltp, p.sl_spot, p.target_spot, p.sl_price, p.target_price,
-      p.progress_pct, p.unrealized_gross, p.unrealized_net,
-    ])]);
-    if (sig === _sigPositions) return;
-    _sigPositions = sig;
     tbody.innerHTML = "";
     if (rows.length === 0) {
       const tr = el("tr");
       const td = el("td", "paper-empty", "કોઈ Open Paper Position નથી. Strategy signal મળતાં Auto-Bot અહીં trade લેશે.");
-      td.colSpan = 11;
+      td.colSpan = 12;
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
@@ -327,13 +304,15 @@
       tr.appendChild(el("td", "text-end", String(p.qty)));
       tr.appendChild(el("td", "text-end", `₹${fmtINR(p.entry_price)}`));
       tr.appendChild(el("td", "text-end fw-bold", `₹${fmtINR(p.current_ltp)}`));
+      const rPts = Number(p.risk_pts ?? Math.abs(Number(p.entry_price) - Number(p.sl_price)));
+      const rRs = Number(p.risk_rs ?? (rPts * Number(p.qty || 65)));
+      const riskTd = el("td", "text-end");
+      riskTd.appendChild(el("div", "fw-bold neg", `₹${fmtINR(rRs)}`));
+      riskTd.appendChild(el("div", "paper-sub-line", `${rPts.toFixed(2)}×${p.qty}`));
+      tr.appendChild(riskTd);
 
       const progTd = el("td");
-      if (Number(p.sl_spot || 0) > 0) {
-        progTd.appendChild(el("div", "paper-sub-line", `Spot SL ₹${fmtINR(p.sl_spot)} → Tgt ₹${fmtINR(p.target_spot)}`));
-      } else {
-        progTd.appendChild(el("div", "paper-sub-line", `SL ₹${fmtINR(p.sl_price)} → Tgt ₹${fmtINR(p.target_price)}`));
-      }
+      progTd.appendChild(el("div", "paper-sub-line", `SL ₹${fmtINR(p.sl_price)} → Tgt ₹${fmtINR(p.target_price)}`));
       const barWrap = el("div", "paper-prog-track");
       const barFill = el("div", `paper-prog-fill ${pnlClass(p.unrealized_net)}`);
       barFill.style.width = `${Math.max(0, Math.min(100, Number(p.progress_pct || 0)))}%`;
@@ -381,14 +360,11 @@
       b.classList.toggle("active", b.dataset.acc === _filterAcc);
     });
 
-    const sig = JSON.stringify([_filterAcc, rows.length, rows[0] ? rows[0].id : 0, rows[0] ? rows[0].net_pnl : 0]);
-    if (sig === _sigTrades) return;
-    _sigTrades = sig;
     tbody.innerHTML = "";
     if (rows.length === 0) {
       const tr = el("tr");
       const td = el("td", "paper-empty", "હજી સુધી કોઈ closed paper trade નથી.");
-      td.colSpan = 10;
+      td.colSpan = 11;
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
@@ -409,6 +385,12 @@
       tr.appendChild(el("td", t.direction === "SELL" ? "neg fw-bold" : "pos fw-bold", `${t.direction} (${t.instrument_type === "OPTION" ? "OPT" : "EQ"})`));
       tr.appendChild(el("td", "text-end", String(t.qty)));
       tr.appendChild(el("td", "text-end", `₹${fmtINR(t.entry_price)} → ₹${fmtINR(t.exit_price)}`));
+      const tRPts = Number(t.risk_pts ?? Math.abs(Number(t.entry_price) - Number(t.sl_price)));
+      const tRRs = Number(t.risk_rs ?? (tRPts * Number(t.qty || 65)));
+      const tRiskTd = el("td", "text-end");
+      tRiskTd.appendChild(el("div", "fw-bold neg", `₹${fmtINR(tRRs)}`));
+      tRiskTd.appendChild(el("div", "paper-sub-line", `${tRPts.toFixed(2)}×${t.qty}`));
+      tr.appendChild(tRiskTd);
       tr.appendChild(el("td", "text-end", `₹${fmtINR(t.total_charges)}`));
       const tNetTd = el("td", `text-end fw-bold ${pnlClass(tNet)}`);
       tNetTd.appendChild(el("span", `paper-pl-pill sm ${tState}`, tWord));
@@ -428,11 +410,8 @@
     const list = document.getElementById("paper-events-list");
     if (!list) return;
     const accMap = accountShortMap(data);
-    const evs = data.events || [];
-    const sig = JSON.stringify([evs.length, evs[0] ? evs[0].id : 0, evs[0] ? evs[0].ts : "", evs[0] ? evs[0].message : ""]);
-    if (sig === _sigEvents) return;
-    _sigEvents = sig;
     list.innerHTML = "";
+    const evs = data.events || [];
     if (evs.length === 0) {
       list.appendChild(el("div", "paper-empty-sm", "No Auto-Bot activity logged yet."));
       return;
@@ -457,7 +436,7 @@
   }
 
   async function refresh() {
-    if (!_active || _inFlight || document.hidden) return;
+    if (!_active || _inFlight) return;
     _inFlight = true;
     try {
       const data = await apiJson("/api/paper/state");
@@ -492,8 +471,6 @@
     if (cutEl) cutEl.value = acc.entry_cutoff_time || (acc.account_id === "nifty_signal" ? "15:00" : "10:30");
     document.getElementById("ps-sq-time").value = acc.auto_square_off_time || "15:15";
     document.getElementById("ps-charges").checked = Boolean(acc.include_charges);
-    const tslEl = document.getElementById("ps-tsl");
-    if (tslEl) tslEl.checked = Boolean(acc.trailing_sl);
     document.getElementById("ps-slippage").value = acc.slippage_pct;
     modal.classList.remove("hidden");
   }
@@ -508,12 +485,31 @@
     const sqAllBtn = document.getElementById("btn-paper-sq-all");
     if (sqAllBtn) {
       sqAllBtn.addEventListener("click", async () => {
-        if (!window.confirm("બધા strategies ના open paper positions અત્યારે close (Square-Off) કરવા છે?")) return;
+        if (!window.confirm("બધા open paper positions અત્યારે close (Square-Off) કરવા છે?")) return;
         try {
           const next = await apiJson("/api/paper/square-off-all", { method: "POST", body: JSON.stringify({}) });
           renderAll(next);
         } catch (err) {
           alert(`Square-Off failed: ${err.message}`);
+        }
+      });
+    }
+
+    const syncBtn = document.getElementById("btn-paper-sync-today");
+    if (syncBtn) {
+      syncBtn.addEventListener("click", async () => {
+        if (!window.confirm("આજના Nifty ચાર્ટના બધા ITM Option સિગ્નલ્સ ₹50,000 capital અને 1 Lot (65 qty) થી Paper Trade માં replay કરવા છે?")) return;
+        const origTxt = syncBtn.textContent;
+        syncBtn.disabled = true;
+        syncBtn.textContent = "Syncing...";
+        try {
+          const next = await apiJson("/api/paper/sync-today", { method: "POST" });
+          renderAll(next);
+        } catch (err) {
+          alert(`Sync failed: ${err.message}`);
+        } finally {
+          syncBtn.disabled = false;
+          syncBtn.textContent = origTxt;
         }
       });
     }
@@ -562,7 +558,6 @@
           entry_cutoff_time: document.getElementById("ps-entry-cutoff")?.value || undefined,
           auto_square_off_time: document.getElementById("ps-sq-time").value,
           include_charges: document.getElementById("ps-charges").checked,
-          trailing_sl: Boolean(document.getElementById("ps-tsl")?.checked),
           slippage_pct: Number(document.getElementById("ps-slippage").value),
         };
         try {
@@ -580,9 +575,6 @@
   }
 
   wireStaticControls();
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && _active) refresh();
-  });
 
   window.TWRPaper = {
     setActive(isActive) {

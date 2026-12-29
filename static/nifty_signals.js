@@ -1,6 +1,6 @@
 /* ============================================================================
-   Nifty 50 9-EMA + Volume (> prev 2) + 3-OTM Option Chain OI (1:2 RR) Signal Overlay
-   Renders BUY/SELL arrows, Entry / SL (Low-5 / High+5) / Target (2x Risk) zones,
+   Nifty 50 1m 9-EMA Cross + Volume (> prev 2) + 3-OTM OI Signal Overlay (1:1.5 RR, Today's Chart)
+   Renders BUY/SELL arrows, Entry / SL (Prev 2 Low-3 / High+3) / Target (1.5x Risk) zones,
    live status pill, and interactive Signal dropdown with clickable trade log.
    Canvas z-index: 5 (below drawing tools z-index: 6, pointer-events: none).
    ============================================================================ */
@@ -200,15 +200,17 @@
       if (!force && this._lastMarkerSig === mSig) return;
       this._lastMarkerSig = mSig;
 
+      const isOpt = Boolean(this.data && this.data.is_option);
+      const optType = (this.data && this.data.option_type) || "CE";
       const markers = [];
       for (const s of list) {
         const isLong = s.side === "LONG";
         markers.push({
           time: Number(s.entry_time),
-          position: isLong ? "belowBar" : "aboveBar",
-          color: isLong ? "#089981" : "#f23645",
-          shape: isLong ? "arrowUp" : "arrowDown",
-          text: isLong ? "BUY" : "SELL",
+          position: isOpt ? "belowBar" : (isLong ? "belowBar" : "aboveBar"),
+          color: isOpt ? (optType === "PE" ? "#7c3aed" : "#089981") : (isLong ? "#089981" : "#f23645"),
+          shape: isOpt ? "arrowUp" : (isLong ? "arrowUp" : "arrowDown"),
+          text: isOpt ? `BUY ${optType}` : (isLong ? "BUY" : "SELL"),
           size: 2,
         });
       }
@@ -216,10 +218,10 @@
         const isLong = frm.side === "LONG";
         markers.push({
           time: Number(frm.time),
-          position: isLong ? "belowBar" : "aboveBar",
+          position: isOpt ? "belowBar" : (isLong ? "belowBar" : "aboveBar"),
           color: "#d97706",
-          shape: isLong ? "arrowUp" : "arrowDown",
-          text: isLong ? "BUY?" : "SELL?",
+          shape: isOpt ? "arrowUp" : (isLong ? "arrowUp" : "arrowDown"),
+          text: isOpt ? `BUY ${optType}?` : (isLong ? "BUY?" : "SELL?"),
           size: 2,
         });
       }
@@ -233,15 +235,18 @@
         this.badgeEl.classList.add("hidden");
         return;
       }
+      const isOpt = Boolean(this.data.is_option);
+      const optType = this.data.option_type || "CE";
+      const lotSize = Number(this.data.lot_size || 65);
       const act = this.data.active_trade;
       const frm = this.data.forming_signal;
       const last = this.data.latest_signal;
       const st = this.data.stats || {};
       const oi = this.data.oi_status || {};
       const vw = this.data.view || {};
-      const vwPrefix = vw.dir === "up"
+      const vwPrefix = !isOpt && vw.dir === "up"
         ? `VIEW UP${vw.target ? `→${fmtPrice(vw.target)}` : ""} (LONG) • `
-        : (vw.dir === "down" ? `VIEW DOWN${vw.target ? `→${fmtPrice(vw.target)}` : ""} (SHORT) • ` : "");
+        : (!isOpt && vw.dir === "down" ? `VIEW DOWN${vw.target ? `→${fmtPrice(vw.target)}` : ""} (SHORT) • ` : "");
 
       let cls = "strategy-pill unmatched";
       let txt = "";
@@ -249,27 +254,33 @@
 
       if (act) {
         const isLong = act.side === "LONG";
+        const sideLbl = isOpt ? `▲ BUY ${optType}` : (isLong ? "▲ BUY" : "▼ SELL");
+        const riskRsPart = isOpt ? ` | Risk:₹${Math.round(Number(act.risk_rs || act.risk * lotSize)).toLocaleString("en-IN")}` : "";
         cls = `strategy-pill ${isLong ? "matched" : "sig-badge-short"}`;
-        txt = `${vwPrefix}${isLong ? "▲ BUY" : "▼ SELL"} ACTIVE • E:${fmtPrice(act.entry)} | SL:${fmtPrice(act.sl)} | T:${fmtPrice(act.target)} | Live:${fmtSigned(act.pnl)}`;
+        txt = `${vwPrefix}${sideLbl} ACTIVE • E:${fmtPrice(act.entry)} | SL:${fmtPrice(act.sl)} | T:${fmtPrice(act.target)}${riskRsPart} | Live:${fmtSigned(act.pnl)}`;
         jumpTime = Number(act.entry_time);
       } else if (frm) {
         const isLong = frm.side === "LONG";
+        const sideLbl = isOpt ? `BUY ${optType}` : (isLong ? "BUY" : "SELL");
         cls = "strategy-pill sig-badge-forming";
-        txt = `${vwPrefix}⏳ FORMING ${isLong ? "BUY" : "SELL"} (${frm.time_str}) • E:${fmtPrice(frm.entry)} | SL:${fmtPrice(frm.sl)} | T:${fmtPrice(frm.target)}`;
+        txt = `${vwPrefix}⏳ FORMING ${sideLbl} (${frm.time_str}) • E:${fmtPrice(frm.entry)} | SL:${fmtPrice(frm.sl)} | T:${fmtPrice(frm.target)}`;
         jumpTime = Number(frm.time);
       } else if (last) {
         const isLong = last.side === "LONG";
+        const sideLbl = isOpt ? `▲ BUY ${optType}` : (isLong ? "▲ BUY" : "▼ SELL");
         const icon = last.outcome === "TARGET" ? "✓" : (last.outcome === "SL" ? "✕" : "EOD");
         const todayStr = st.today_trades > 0
-          ? ` • Today: ${st.today_wins}W/${st.today_losses}L (${fmtSigned(st.today_pts)} pts)`
+          ? ` • Today: ${st.today_wins}W/${st.today_losses}L (${fmtSigned(st.today_pts)} pts${isOpt ? ` / ${Number(st.today_pts) >= 0 ? "+" : "-"}₹${Math.abs(Math.round(Number(st.today_pts) * lotSize)).toLocaleString("en-IN")}` : ""})`
           : "";
         cls = `strategy-pill ${last.pnl >= 0 ? "matched" : "sig-badge-short"}`;
-        txt = `${vwPrefix}⚡ ${isLong ? "▲ BUY" : "▼ SELL"} ${last.entry_time_str} (${fmtSigned(last.pnl)} ${icon})${todayStr}`;
+        txt = `${vwPrefix}⚡ ${sideLbl} ${last.entry_time_str} (${fmtSigned(last.pnl)} ${icon})${todayStr}`;
         jumpTime = Number(last.entry_time);
-      } else if (oi.total > 0 && !oi.ready) {
+      } else if (!isOpt && oi.total > 0 && !oi.ready) {
         txt = `${vwPrefix}⚡ Loading 3-OTM OI (${oi.loaded}/${oi.total})...`;
+      } else if (isOpt) {
+        txt = `⚡ ${this.data.contract_name || optType}: No ${optType === "PE" ? "SHORT→PE" : "LONG→CE"} trade today`;
       } else {
-        txt = `${vwPrefix}⚡ 9EMA+Vol+OI: No signal yet (${this.data.timeframe || "1m"})`;
+        txt = `${vwPrefix}⚡ 9EMA+Vol+3OTM-OI (1:1.5): No signal yet (${this.data.timeframe || "1m"})`;
       }
 
       const bSig = `${cls}|${txt}|${jumpTime}`;
@@ -290,11 +301,16 @@
       if (!force && this._lastMenuSig === mSig) return;
       this._lastMenuSig = mSig;
 
-      const oiTxt = oi.total > 0
-        ? (oi.ready
-            ? `3-OTM OI (${oi.expiry || "--"}): Ready (${oi.loaded}/${oi.total} strikes)`
-            : `3-OTM OI (${oi.expiry || "--"}): Loading ${oi.loaded}/${oi.total} strikes...`)
-        : `3-OTM OI (${oi.expiry || "--"}): Live Ready`;
+      const isOpt = Boolean(d.is_option);
+      const optType = d.option_type || "CE";
+      const lotSize = Number(d.lot_size || 65);
+      const oiTxt = isOpt
+        ? `${d.contract_name || optType} • 1 Lot=${lotSize} • SL Low • 1:1.5 RR`
+        : (oi.total > 0
+            ? (oi.ready
+                ? `3-OTM OI (${oi.expiry || "--"}): Ready (${oi.loaded}/${oi.total}) • Today ${st.today_date || "--"}`
+                : `3-OTM OI (${oi.expiry || "--"}): Loading ${oi.loaded}/${oi.total}...`)
+            : `3-OTM OI (${oi.expiry || "--"}): Ready • Today ${st.today_date || "--"}`);
 
       const recent = list.slice(-12).reverse();
       const rowsHtml = recent.length > 0
@@ -302,27 +318,32 @@
             const isLong = s.side === "LONG";
             const outCls = s.outcome === "ACTIVE" ? "sig-active" : (s.pnl >= 0 ? "sig-win" : "sig-loss");
             const outTxt = s.outcome === "TARGET" ? `${fmtSigned(s.pnl)} ✓` : (s.outcome === "SL" ? `${fmtSigned(s.pnl)} ✕` : (s.outcome === "ACTIVE" ? `LIVE ${fmtSigned(s.pnl)}` : `${fmtSigned(s.pnl)} EOD`));
+            const sideText = isOpt ? `▲ BUY ${optType}` : (isLong ? "▲ BUY" : "▼ SELL");
+            const subMeta = isOpt
+              ? `Risk: ₹${Math.round(Number(s.risk_rs || (s.risk * lotSize))).toLocaleString("en-IN")} (${Number(s.risk || 0).toFixed(2)}×${lotSize}) • SL Bar: ${s.sl_time_str || "--"}`
+              : `Put OI: ${fmtLakhs(s.put_oi)} vs Call OI: ${fmtLakhs(s.call_oi)} • Risk: ${Number(s.risk || 0).toFixed(1)} pts`;
             return `
               <button type="button" class="sig-row" data-sig-time="${s.entry_time}">
                 <div class="sig-row-top">
-                  <span class="sig-side ${isLong ? "sig-long" : "sig-short"}">${isLong ? "▲ BUY" : "▼ SELL"}</span>
+                  <span class="sig-side ${isLong ? "sig-long" : "sig-short"}">${sideText}</span>
                   <span class="sig-time">${s.date.slice(5)} ${s.entry_time_str}</span>
                   <span class="sig-out ${outCls}">${outTxt}</span>
                 </div>
                 <div class="sig-row-sub">
                   E:${fmtPrice(s.entry)} • SL:${fmtPrice(s.sl)} • T:${fmtPrice(s.target)}
                 </div>
-                <div class="sig-row-oi">
-                  Put OI: ${fmtLakhs(s.put_oi)} vs Call OI: ${fmtLakhs(s.call_oi)}${s.rsi14 != null ? ` • RSI: ${Number(s.rsi14).toFixed(1)}` : ""}
-                </div>
+                <div class="sig-row-oi">${subMeta}</div>
               </button>
             `;
           }).join("")
         : `<div class="sig-empty">No matching signals in loaded candles yet.</div>`;
 
-      const lotRs = Math.round(Number(st.net_pts || 0) * 65);
+      const lotRs = Math.round(Number(st.net_pts || 0) * lotSize);
+      const menuTitle = isOpt
+        ? `${d.contract_name || optType} • ITM Option Trades (1:1.5 RR)`
+        : "9 EMA + Vol (&gt;2) + 3-OTM OI • SL Prev2 ±3 • 1:1.5 RR";
       this.sigMenu.innerHTML = `
-        <div class="ind-menu-title">9 EMA + Vol (&gt;2) + RSI(50) + 3-OTM OI (1:2 RR)</div>
+        <div class="ind-menu-title">${menuTitle}</div>
         <label class="ind-option">
           <span class="ind-option-left">
             <input type="checkbox" data-sig-opt="enabled" ${this.enabled ? "checked" : ""} />
@@ -468,16 +489,25 @@
       ctx.restore();
 
       const isLong = t.side === "LONG";
+      const isOpt = Boolean(this.data && this.data.is_option);
+      const optType = (this.data && this.data.option_type) || "CE";
+      const lotSize = Number((this.data && this.data.lot_size) || 65);
       if (isFocus || isForming) {
         const tgtPts = Math.abs(t.target - t.entry);
         const slPts = Math.abs(t.entry - t.sl);
+        const tgtLbl = isOpt
+          ? `TARGET ${fmtPrice(t.target)} (+${tgtPts.toFixed(1)} | +₹${Math.round(tgtPts * lotSize).toLocaleString("en-IN")})`
+          : `TARGET ${fmtPrice(t.target)} (+${tgtPts.toFixed(1)})`;
         const eLabel = isForming
-          ? `FORMING ${isLong ? "BUY" : "SELL"} ${fmtPrice(t.entry)}`
-          : `${isLong ? "BUY" : "SELL"} ${fmtPrice(t.entry)} (1:2)`;
+          ? `FORMING ${isOpt ? `BUY ${optType}` : (isLong ? "BUY" : "SELL")} ${fmtPrice(t.entry)}`
+          : `${isOpt ? `BUY ${optType}` : (isLong ? "BUY" : "SELL")} ${fmtPrice(t.entry)} (1:1.5)`;
+        const slLbl = isOpt
+          ? `SL ${fmtPrice(t.sl)} (-${slPts.toFixed(1)} | -₹${Math.round(slPts * lotSize).toLocaleString("en-IN")})`
+          : `SL ${fmtPrice(t.sl)} (-${slPts.toFixed(1)})`;
         const anchorX = clamp(right - 4, 52, plotW - 4);
         drawPill(
           ctx,
-          `TARGET ${fmtPrice(t.target)} (+${tgtPts.toFixed(1)})`,
+          tgtLbl,
           anchorX,
           isLong ? yT - 10 : yT + 10,
           "#089981",
@@ -503,7 +533,7 @@
         );
         drawPill(
           ctx,
-          `SL ${fmtPrice(t.sl)} (-${slPts.toFixed(1)})`,
+          slLbl,
           anchorX,
           isLong ? yS + 10 : yS - 10,
           "#f23645",

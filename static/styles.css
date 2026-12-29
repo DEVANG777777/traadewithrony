@@ -134,25 +134,6 @@ html, body {
   50% { opacity: 0.45; transform: scale(0.82); }
 }
 
-.btn-refresh-app {
-  border: 1px solid #93c5fd;
-  background: #eff6ff;
-  color: #1d4ed8;
-  font-weight: 700;
-  font-size: 12px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: all 0.15s ease;
-}
-
-.btn-refresh-app:hover {
-  background: #1d6ce0;
-  border-color: #1d4ed8;
-  color: #ffffff;
-}
-
 .btn-settings {
   border: 1px solid var(--border);
   background: #f8fafc;
@@ -2257,7 +2238,6 @@ body.paper-terminal-active .term-tab {
 }
 
 body.paper-terminal-active .live-badge,
-body.paper-terminal-active .btn-refresh-app,
 body.paper-terminal-active .btn-settings {
   font-size: 13.5px;
   padding: 6px 13px;
@@ -2943,5 +2923,17 @@ body.paper-terminal-active .btn-settings {
   }
   .paper-hero-amount {
     font-size: 25px;
+  }
+}
+
+@media (min-width: 992px) {
+  .paper-acc-card.single-strategy .paper-acc-kpis {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+@media (min-width: 1400px) {
+  .paper-acc-card.single-strategy .paper-acc-kpis {
+    grid-template-columns: repeat(6, 1fr);
   }
 }
