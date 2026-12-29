@@ -1851,7 +1851,8 @@ class SmartAPILiveClient:
                                 sig_5m = {
                                     "side": "LONG",
                                     "outcome": "ACTIVE",
-                                    "entry_time": int(c5[i]["time"]),
+                                    "entry_time": int(c5[i]["time"]) + 300,
+                                    "bar_time": int(c5[i]["time"]),
                                     "entry": round(cl, 2),
                                     "sl": round(l - 5.0, 2),
                                     "target": round(cl + 2.0 * risk, 2),
@@ -1862,7 +1863,8 @@ class SmartAPILiveClient:
                                 sig_5m = {
                                     "side": "SHORT",
                                     "outcome": "ACTIVE",
-                                    "entry_time": int(c5[i]["time"]),
+                                    "entry_time": int(c5[i]["time"]) + 300,
+                                    "bar_time": int(c5[i]["time"]),
                                     "entry": round(cl, 2),
                                     "sl": round(h + 5.0, 2),
                                     "target": round(cl - 2.0 * risk, 2),
@@ -1893,7 +1895,8 @@ class SmartAPILiveClient:
                             sig_pdh = {
                                 "side": "LONG",
                                 "outcome": "ACTIVE",
-                                "entry_time": int(bar["time"]),
+                                "entry_time": int(bar["time"]) + 900,
+                                "bar_time": int(bar["time"]),
                                 "entry": round(cl, 2),
                                 "pdh": round(pdh, 2),
                                 "pdl": round(pdl, 2),
@@ -1903,7 +1906,8 @@ class SmartAPILiveClient:
                             sig_pdh = {
                                 "side": "SHORT",
                                 "outcome": "ACTIVE",
-                                "entry_time": int(bar["time"]),
+                                "entry_time": int(bar["time"]) + 900,
+                                "bar_time": int(bar["time"]),
                                 "entry": round(cl, 2),
                                 "pdh": round(pdh, 2),
                                 "pdl": round(pdl, 2),
