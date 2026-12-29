@@ -727,6 +727,56 @@ class PaperEngineFocusedNiftyTests(unittest.TestCase):
         self.assertFalse(is_cross_site_mutation("POST", "/api/paper/square-off-all", {"host": "127.0.0.1:8001", "origin": "http://127.0.0.1:8001"}))
         self.assertFalse(is_cross_site_mutation("POST", "/api/paper/square-off-all", {"host": "127.0.0.1:8001"}))
 
+    def test_claude_four_edge_cases(self) -> None:
+        # 1) Signal arriving during 300s cooldown must NOT be permanently burned
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            t0 = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+            sig1 = {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t0.timestamp()), "entry": 25700.0, "sl": 25660.0, "target": 25780.0}
+            pe.step({"mode": "live", "market_open": True, "nifty_ltp": 25700.0, "nifty_options": _nifty_opts(150.0), "nifty_5m_signal": sig1}, now_override=t0)
+            pe.exit_position(pe.get_state()["positions"][0]["id"])
+            with pe._conn() as con:
+                con.execute("UPDATE paper_trades SET exit_time = ?", ((t0 + timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S"),))
+                con.commit()
+            # New signal arrives inside 300s cooldown (at +60s) -> skipped temporarily
+            t_sig2 = t0 + timedelta(seconds=60)
+            sig2 = {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t_sig2.timestamp()), "entry": 25700.0, "sl": 25660.0, "target": 25780.0}
+            pe.step({"mode": "live", "market_open": True, "nifty_ltp": 25700.0, "nifty_options": _nifty_opts(150.0), "nifty_5m_signal": sig2}, now_override=t_sig2)
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+            # After 300s cooldown ends (at +320s, still inside 420s signal freshness!) -> MUST enter!
+            pe.step({"mode": "live", "market_open": True, "nifty_ltp": 25700.0, "nifty_options": _nifty_opts(150.0), "nifty_5m_signal": sig2}, now_override=t0 + timedelta(seconds=320))
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 1)
+
+        # 2) Kill-switch triggered during stale feed MUST close open position once feed turns fresh
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            pe.update_account_settings("nifty_signal", {"daily_loss_limit": 500.0})
+            t0 = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+            pe.step({"mode": "live", "market_open": True, "nifty_ltp": 25700.0, "nifty_options": _nifty_opts(150.0), "nifty_5m_signal": {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t0.timestamp()), "entry": 25700.0, "sl": 25600.0, "target": 25900.0}}, now_override=t0)
+            # Price drops to 130 (-₹1,300) first while fresh (no, simulate realized loss or stale after update):
+            with pe._conn() as con:
+                con.execute("UPDATE paper_positions SET current_ltp = 130.0 WHERE account_id = 'nifty_signal'")
+                con.commit()
+            # Trigger kill-switch while feed_stale=True -> marks kill_switched_date, leaves open until fresh
+            pe.step({"mode": "live", "market_open": True, "feed_stale": True, "feed_age_sec": 30.0, "nifty_ltp": 25680.0, "nifty_options": _nifty_opts(130.0)}, now_override=t0 + timedelta(seconds=10))
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 1)
+            # Feed recovers (feed_stale=False) -> MUST immediately close remaining kill-switched position!
+            pe.step({"mode": "live", "market_open": True, "feed_stale": False, "nifty_ltp": 25680.0, "nifty_options": _nifty_opts(130.0)}, now_override=t0 + timedelta(seconds=20))
+            st = pe.get_state()
+            self.assertEqual(st["summary"]["open_positions"], 0)
+            self.assertEqual(st["trades"][0]["exit_reason"], "Daily Loss Kill-Switch")
+
+        # 4) Late-entry skipped signal stays permanently consumed even if spot bounces back inside 420s
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            t0 = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+            sig = {"side": "LONG", "outcome": "ACTIVE", "entry_time": int(t0.timestamp()), "entry": 25700.0, "sl": 25660.0, "target": 25780.0}
+            pe.step({"mode": "live", "market_open": True, "nifty_ltp": 25650.0, "nifty_options": _nifty_opts(150.0), "nifty_5m_signal": sig}, now_override=t0)
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+            # Spot bounces back to 25700 within 60s -> MUST STILL NOT enter broken signal!
+            pe.step({"mode": "live", "market_open": True, "nifty_ltp": 25700.0, "nifty_options": _nifty_opts(150.0), "nifty_5m_signal": sig}, now_override=t0 + timedelta(seconds=60))
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+
     def test_config_exposes_app_host(self) -> None:
         from app.config import get_settings
         cfg = get_settings()

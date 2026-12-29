@@ -224,6 +224,7 @@ class SmartAPILiveClient:
         self._last_ws_data_ts: float = 0.0
         self._pinned_opt_contracts: set[str] = set()
         self._scrip_loaded_date: str = ""
+        self._scrip_refresh_attempt_ts: float = 0.0
         self._active_symbol: str = "RELIANCE"
         self._active_side: str = "gainer"
         self._prev_day_baselines: Dict[str, Dict] = {}
@@ -1782,9 +1783,9 @@ class SmartAPILiveClient:
             now = time.time()
             now_ist = datetime.now(IST)
             today_iso = now_ist.date().isoformat()
-            # Daily expiry rollover check: refresh scrip master once per new IST day if server stays running
-            if today_iso != self._scrip_loaded_date and self._scrip_loaded_date:
-                self._scrip_loaded_date = today_iso
+            # Daily expiry rollover check: only mark _scrip_loaded_date inside _refresh_scrip_master_bg() on success; retry every 5m on failure
+            if today_iso != self._scrip_loaded_date and self._scrip_loaded_date and (now - self._scrip_refresh_attempt_ts) >= 300.0:
+                self._scrip_refresh_attempt_ts = now
                 threading.Thread(target=self._refresh_scrip_master_bg, daemon=True, name="ScripMaster-Rollover").start()
             market_open = _is_nse_market_open(now_ist)
             # ALWAYS evaluate live Nifty 5m & 15m PDH/PDL bot signals from RAM even during REST rate-limit backoff

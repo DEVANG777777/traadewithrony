@@ -438,15 +438,15 @@ class PaperTradingEngine:
         if raw_price <= 0:
             return None
 
-        # Duplicate guard: atomic claim works safely even if two processes share the SQLite DB
-        cur = con.execute(
+        # Duplicate check first (actual atomic INSERT claim runs ONLY after cooldown/max-open/kill-switch/cash pass)
+        dup = con.execute(
             """
-            INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key)
-            VALUES (?, ?, ?, ?, ?)
+            SELECT 1 FROM paper_daily_entries
+            WHERE account_id = ? AND trade_date = ? AND symbol = ? AND instrument_type = ? AND signal_key = ?
             """,
             (account_id, trade_date, symbol, instrument_type, signal_key),
-        )
-        if cur.rowcount == 0:
+        ).fetchone()
+        if dup:
             return None
 
         # Anti-re-entry cooldown: wait 5 minutes (300s) after ANY exit on same (account, symbol)
@@ -544,6 +544,17 @@ class PaperTradingEngine:
         else:
             sl_price = round(max(0.05, entry_price * (1.0 - sl_p)), 2)
             target_price = round(entry_price * (1.0 + tgt_p), 2)
+
+        # Atomic claim inside BEGIN IMMEDIATE transaction (after all temporary guards passed!)
+        cur = con.execute(
+            """
+            INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (account_id, trade_date, symbol, instrument_type, signal_key),
+        )
+        if cur.rowcount == 0:
+            return None
 
         con.execute(
             "UPDATE paper_accounts SET cash_balance = cash_balance - ?, updated_at = ? WHERE account_id = ?",
@@ -727,12 +738,28 @@ class PaperTradingEngine:
                         "SELECT * FROM paper_accounts WHERE account_id = ?", (acc["account_id"],)
                     ).fetchone()
 
-            # 2. Check daily loss kill-switch across open positions
+            # 2. Check daily loss kill-switch across open positions (and finish closing if earlier trigger happened while feed_stale)
             for acc_id, acc in list(accounts.items()):
                 lim = float(acc["daily_loss_limit"] or 0.0)
                 if lim <= 0 or not int(acc["enabled"]):
                     continue
                 if acc["kill_switched_date"] == trade_date:
+                    if not feed_stale:
+                        rem_pos = con.execute("SELECT * FROM paper_positions WHERE account_id = ?", (acc_id,)).fetchall()
+                        if rem_pos:
+                            for kpos in rem_pos:
+                                kltp = float(kpos["current_ltp"] or kpos["entry_price"])
+                                self._close_position_locked(
+                                    con, kpos, kltp, "Daily Loss Kill-Switch", now_dt,
+                                    bool(acc["include_charges"]), float(acc["slippage_pct"] or 0.0),
+                                )
+                            self._log_event(
+                                con, acc_id, "KILL_SWITCH",
+                                f"WS feed recovered — closed {len(rem_pos)} remaining kill-switched position(s).",
+                            )
+                            accounts[acc_id] = con.execute(
+                                "SELECT * FROM paper_accounts WHERE account_id = ?", (acc_id,)
+                            ).fetchone()
                     continue
                 day_pnl = self._daily_realized_pnl(con, acc_id, trade_date) + self._open_unrealized_pnl(con, acc_id)
                 if day_pnl <= -lim:
@@ -790,13 +817,22 @@ class PaperTradingEngine:
                         sp_sl = float(sig.get("sl") or 0.0)
                         sp_tgt = float(sig.get("target") or 0.0)
 
-                    # Late-entry guard: skip if spot already crossed SL or Target (prevents instant -₹72 charge whipsaw)
+                    # Late-entry guard: skip & permanently consume signal if spot already crossed SL or Target
                     if sp_sl > 0 and sp_tgt > 0 and nifty_spot > 0:
                         already_past = (
                             (sig_side == "LONG" and (nifty_spot <= sp_sl or nifty_spot >= sp_tgt))
                             or (sig_side == "SHORT" and (nifty_spot >= sp_sl or nifty_spot <= sp_tgt))
                         )
                         if already_past:
+                            con.execute(
+                                "INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key) VALUES (?, ?, ?, ?, ?)",
+                                (acc_row["account_id"], trade_date, "NIFTY", "OPTION" if str(acc_row["trade_mode"]) == "option" else "SPOT", sig_key),
+                            )
+                            if str(acc_row["trade_mode"]) == "both":
+                                con.execute(
+                                    "INSERT OR IGNORE INTO paper_daily_entries (account_id, trade_date, symbol, instrument_type, signal_key) VALUES (?, ?, ?, ?, ?)",
+                                    (acc_row["account_id"], trade_date, "NIFTY 50", "SPOT", sig_key),
+                                )
                             sk_k = f"{acc_row['account_id']}|PAST|{sig_key}"
                             if sk_k not in self._skip_logged_keys:
                                 self._skip_logged_keys.add(sk_k)
