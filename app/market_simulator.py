@@ -780,14 +780,20 @@ class MarketSimulator:
             nifty_ltp = float(self.indices_quote.get("NIFTY 50", {}).get("ltp") or 0.0)
             if nifty_ltp > 0:
                 n_atm = round_to_strike(nifty_ltp, 50.0)
-                n_lbl = int(n_atm) if float(n_atm).is_integer() else n_atm
-                for ot in ("CE", "PE"):
-                    intr = max(0.0, (nifty_ltp - n_atm) if ot == "CE" else (n_atm - nifty_ltp))
-                    prem = round(max(12.0, intr + 125.0 + (nifty_ltp % 17.0) * 0.4), 2)
-                    c_name = f"NIFTY {n_lbl} {ot}"
-                    info = {"contract_name": c_name, "strike": float(n_atm), "option_type": ot, "ltp": prem, "lot_size": 65}
-                    nifty_options[ot] = info
-                    stock_options[f"CONTRACT:{c_name}"] = info
+                # Populate +/-5 strikes around ATM so open simulated option positions never freeze when spot shifts strikes
+                for offset in range(-5, 6):
+                    stk = float(n_atm + offset * 50.0)
+                    s_lbl = int(stk) if stk.is_integer() else stk
+                    dist = abs(nifty_ltp - stk)
+                    tv = max(8.0, 125.0 - dist * 0.22 + (nifty_ltp % 17.0) * 0.4)
+                    for ot in ("CE", "PE"):
+                        intr = max(0.0, (nifty_ltp - stk) if ot == "CE" else (stk - nifty_ltp))
+                        prem = round(max(1.0, intr + tv), 2)
+                        c_name = f"NIFTY {s_lbl} {ot}"
+                        info = {"contract_name": c_name, "strike": stk, "option_type": ot, "ltp": prem, "lot_size": 65}
+                        if offset == 0:
+                            nifty_options[ot] = info
+                        stock_options[f"CONTRACT:{c_name}"] = info
 
             sorted_g = sorted(self.stocks.values(), key=lambda x: x["pct"], reverse=True)
             sorted_l = sorted(self.stocks.values(), key=lambda x: x["pct"])

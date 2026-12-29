@@ -216,3 +216,23 @@ def save_settings_to_env(updates: Dict[str, str]) -> Dict[str, str]:
             set_key(str(ENV_PATH), key, clean_val)
             os.environ[key] = clean_val
     return get_settings()
+
+
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]", "testserver"})
+
+
+def is_remote_or_proxied(headers, client_host: str = "") -> bool:
+    """Detect reverse-proxy headers (e.g. Nginx on 127.0.0.1) or non-local Host headers."""
+    if headers.get("x-forwarded-for") or headers.get("x-real-ip") or headers.get("forwarded"):
+        return True
+    host_hdr = (headers.get("host") or "").strip().lower()
+    if host_hdr:
+        if host_hdr.startswith("["):
+            host_only = host_hdr.split("]", 1)[0] + "]"
+        else:
+            host_only = host_hdr.split(":", 1)[0]
+        if host_only not in _LOCAL_HOSTS:
+            return True
+    if client_host and client_host.lower() not in _LOCAL_HOSTS:
+        return True
+    return False

@@ -131,14 +131,26 @@
     }
     if (badge) {
       if (m.mode === "simulation") {
-        badge.textContent = "SIM AUTO-BOT ACTIVE (Demo Feed)";
+        badge.textContent = "SIM AUTO-BOT ACTIVE (Demo Option Pricing)";
         badge.className = "paper-status-pill sim";
+      } else if (m.feed_stale) {
+        badge.textContent = `WS FEED STALE (${Math.round(m.feed_age_sec || 0)}s) — Auto-Bot Paused`;
+        badge.className = "paper-status-pill closed";
+        badge.style.background = "#fee2e2";
+        badge.style.color = "#991b1b";
+        badge.style.borderColor = "#f87171";
+      } else if (m.is_holiday) {
+        badge.textContent = "NSE Market Holiday — Auto-Bot Armed for Next Session";
+        badge.className = "paper-status-pill closed";
+        badge.style.cssText = "";
       } else if (m.market_open) {
         badge.textContent = "LIVE MARKET • 3 Nifty Strategies Active";
         badge.className = "paper-status-pill live";
+        badge.style.cssText = "";
       } else {
         badge.textContent = "Market Closed — Auto-Bot Armed for Next Session";
         badge.className = "paper-status-pill closed";
+        badge.style.cssText = "";
       }
     }
 

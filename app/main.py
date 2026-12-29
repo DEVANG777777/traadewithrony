@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.websockets import WebSocketState
 
-from app.config import BASE_DIR, get_settings, has_smartapi_credentials, save_settings_to_env
+from app.config import BASE_DIR, get_settings, has_smartapi_credentials, is_remote_or_proxied, save_settings_to_env
 from app.engine import engine
 from app.paper_engine import get_paper_engine
 
@@ -32,11 +32,21 @@ STATIC_DIR = BASE_DIR / "static"
 security = HTTPBasic(auto_error=False)
 
 
-def _check_basic_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -> None:
+def _check_basic_auth(
+    request: Request,
+    credentials: HTTPBasicCredentials | None = Depends(security),
+) -> None:
     cfg = get_settings()
     u = cfg.get("APP_AUTH_USER", "")
     p = cfg.get("APP_AUTH_PASS", "")
     if not u or not p:
+        client_host = request.client.host if request.client else ""
+        if is_remote_or_proxied(request.headers, client_host):
+            logger.warning("Blocked remote/proxied request because APP_AUTH_USER/PASS are not set (host=%s)", request.headers.get("host", ""))
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="APP_AUTH_USER and APP_AUTH_PASS must be set in .env before exposing this app behind a domain or proxy.",
+            )
         return
     if not credentials:
         raise HTTPException(
@@ -59,6 +69,10 @@ def _verify_ws_auth(ws: WebSocket) -> bool:
     u = cfg.get("APP_AUTH_USER", "")
     p = cfg.get("APP_AUTH_PASS", "")
     if not u or not p:
+        client_host = ws.client.host if ws.client else ""
+        if is_remote_or_proxied(ws.headers, client_host):
+            logger.warning("Blocked remote/proxied WebSocket because APP_AUTH_USER/PASS are not set (host=%s)", ws.headers.get("host", ""))
+            return False
         return True
     auth = ws.headers.get("authorization", "")
     if not auth.lower().startswith("basic "):
@@ -254,6 +268,9 @@ async def paper_state(mode: str | None = None) -> Dict:
     meta = {
         "mode": feed.get("mode", engine.active_mode),
         "market_open": bool(feed.get("market_open", False)),
+        "is_holiday": bool(feed.get("is_holiday", False)),
+        "feed_stale": bool(feed.get("feed_stale", False)),
+        "feed_age_sec": float(feed.get("feed_age_sec", 0.0) or 0.0),
         "nifty_ltp": float(feed.get("nifty_ltp") or 0.0),
         "stock_match_count": len(feed.get("stock_matches") or []),
         "dstar_match_count": sum(1 for m in (feed.get("stock_matches") or []) if int(m.get("stars") or 0) >= 2),
@@ -337,7 +354,7 @@ async def update_settings(payload: SettingsPayload) -> Dict:
         updates["ANGEL_TOTP_SECRET"] = payload.ANGEL_TOTP_SECRET
 
     save_settings_to_env(updates)
-    mode, msg = engine.initialize_mode()
+    mode, msg = await asyncio.to_thread(engine.initialize_mode)
     return {"ok": True, "active_mode": mode, "status_message": msg}
 
 

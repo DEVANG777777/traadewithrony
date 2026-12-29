@@ -128,13 +128,16 @@ INDEX_TOKENS = {
 }
 
 
+from app.holidays import is_nse_holiday, is_nse_market_open, is_nse_trading_day
+
+
 def _is_nse_market_open(now_ist: datetime) -> bool:
-    return now_ist.weekday() < 5 and (9, 15) <= (now_ist.hour, now_ist.minute) <= (15, 30)
+    return is_nse_market_open(now_ist)
 
 
 def _strategy_window_state(now_ist: datetime) -> str:
     """Return 09:15 strategy phase: waiting_919 | live_919 | post_920 | off_market."""
-    if now_ist.weekday() < 5:
+    if is_nse_trading_day(now_ist):
         t = (now_ist.hour, now_ist.minute, now_ist.second)
         if (9, 0, 0) <= t < (9, 19, 0):
             return "waiting_919"
@@ -218,6 +221,7 @@ class SmartAPILiveClient:
         self._rate_limit_until: float = 0.0
         self._chart_priority_until: float = 0.0
         self._last_t2_view_ts: float = 0.0
+        self._last_ws_data_ts: float = 0.0
         self._active_symbol: str = "RELIANCE"
         self._active_side: str = "gainer"
         self._prev_day_baselines: Dict[str, Dict] = {}
@@ -802,6 +806,7 @@ class SmartAPILiveClient:
             ltp = round(float(ltp_raw) / 100.0, 2) if ltp_raw else float(prev.get("ltp", 0.0))
             if ltp <= 0:
                 return
+            self._last_ws_data_ts = now
             close = round(float(close_raw) / 100.0, 2) if close_raw else float(prev.get("close", ltp))
             prev_c = close or ltp or 1.0
 
@@ -2239,7 +2244,8 @@ class SmartAPILiveClient:
                 for name in ("NIFTY 50", "BANK NIFTY", "SENSEX"):
                     q = self.quotes.get(INDEX_TOKENS[name]["token"], {"ltp": 0.0, "change": 0.0, "pct": 0.0})
                     idx_hdr_fast.append({"symbol": name, "ltp": q["ltp"], "change": q["change"], "pct": q["pct"]})
-                stale_ws = not self.connected
+                ws_age = (time.time() - self._last_ws_data_ts) if self._last_ws_data_ts > 0 else 9999.0
+                stale_ws = (not self.connected) or (is_nse_market_open(datetime.now(IST)) and ws_age > 15.0)
             return {
                 "timestamp": int(time.time()),
                 "mode": "live",
@@ -2658,7 +2664,10 @@ class SmartAPILiveClient:
         """Pure-RAM read-only feed for Paper Trading Auto-Bot (ZERO REST or broker calls)."""
         now_ist = datetime.now(IST)
         today_iso = now_ist.date().isoformat()
+        holiday_today = is_nse_holiday(now_ist)
         market_open = _is_nse_market_open(now_ist)
+        feed_age_sec = round((time.time() - self._last_ws_data_ts), 1) if self._last_ws_data_ts > 0 else 9999.0
+        feed_stale = bool(market_open and feed_age_sec > 15.0)
         stock_ltps: Dict[str, float] = {}
         stock_options: Dict[str, Dict] = {}
         nifty_options: Dict[str, Dict] = {}
@@ -2780,6 +2789,9 @@ class SmartAPILiveClient:
         return {
             "mode": "live",
             "market_open": market_open,
+            "is_holiday": holiday_today,
+            "feed_stale": feed_stale,
+            "feed_age_sec": feed_age_sec,
             "nifty_ltp": nifty_ltp,
             "nifty_options": nifty_options,
             "nifty_signal": nifty_signal,

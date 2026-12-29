@@ -474,6 +474,116 @@ class PaperEngineFocusedNiftyTests(unittest.TestCase):
         self.assertNotIn("nifty_index", snap3)
         self.assertNotIn("gainers", snap3)
 
+    def test_stale_ws_feed_pauses_entries_and_sl_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            t0 = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+            sig = {
+                "side": "LONG",
+                "outcome": "ACTIVE",
+                "entry_time": int(t0.timestamp()),
+                "entry": 25700.0,
+                "sl": 25650.0,
+                "target": 25800.0,
+            }
+            # Stale feed -> MUST NOT open new position
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "feed_stale": True,
+                    "feed_age_sec": 30.0,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": _nifty_opts(150.0),
+                    "nifty_pdh_signal": sig,
+                },
+                now_override=t0,
+            )
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 0)
+            self.assertTrue(any(ev["event_type"] == "STALE_FEED" for ev in pe.get_state()["events"]))
+
+            # Fresh feed -> opens normally
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "feed_stale": False,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": _nifty_opts(150.0),
+                    "nifty_pdh_signal": sig,
+                },
+                now_override=t0 + timedelta(seconds=5),
+            )
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 2)
+
+            # Stale feed with crashing price -> MUST NOT trigger false SL exit while WS is dead
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "feed_stale": True,
+                    "feed_age_sec": 25.0,
+                    "nifty_ltp": 25500.0,
+                    "nifty_options": _nifty_opts(50.0),
+                },
+                now_override=t0 + timedelta(seconds=30),
+            )
+            self.assertEqual(pe.get_state()["summary"]["open_positions"], 2)
+
+    def test_nse_holidays_overnight_label_sim_strikes_and_proxy_guard(self) -> None:
+        from app.config import is_remote_or_proxied
+        from app.holidays import is_nse_holiday, is_nse_market_open
+        from app.market_simulator import MarketSimulator
+
+        self.assertTrue(is_nse_holiday(datetime(2026, 12, 25, 10, 0, tzinfo=IST)))
+        self.assertFalse(is_nse_market_open(datetime(2026, 12, 25, 10, 0, tzinfo=IST)))
+        self.assertTrue(is_nse_holiday(datetime(2027, 1, 26, 10, 0, tzinfo=IST)))
+        self.assertTrue(is_nse_holiday(datetime(2027, 10, 29, 10, 0, tzinfo=IST)))
+        self.assertTrue(is_nse_market_open(datetime(2026, 12, 29, 12, 0, tzinfo=IST)))
+
+        # Proxy / remote Host guard (local Desktop App allowed; Nginx/domain blocked without auth)
+        self.assertFalse(is_remote_or_proxied({"host": "127.0.0.1:8001"}, "127.0.0.1"))
+        self.assertFalse(is_remote_or_proxied({"host": "localhost:8001"}, "127.0.0.1"))
+        self.assertTrue(is_remote_or_proxied({"host": "127.0.0.1:8001", "x-forwarded-for": "1.2.3.4"}, "127.0.0.1"))
+        self.assertTrue(is_remote_or_proxied({"host": "trade.example.com"}, "127.0.0.1"))
+
+        # Simulation populates +/-5 strikes around ATM so shifted positions keep updating
+        sim = MarketSimulator()
+        feed = sim.get_paper_feed()
+        nifty_contracts = [k for k in feed["stock_options"] if k.startswith("CONTRACT:NIFTY ")]
+        self.assertGreaterEqual(len(nifty_contracts), 22)
+
+        # Past-day carry uses explicit Missed 15:15 (Overnight) reason
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            t_prev = datetime(2026, 12, 28, 10, 0, tzinfo=IST)
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": _nifty_opts(150.0),
+                    "nifty_pdh_signal": {
+                        "side": "LONG", "outcome": "ACTIVE", "entry_time": int(t_prev.timestamp()),
+                        "entry": 25700.0, "sl": 25650.0, "target": 25800.0,
+                    },
+                },
+                now_override=t_prev,
+            )
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25710.0,
+                    "nifty_options": _nifty_opts(155.0),
+                },
+                now_override=datetime(2026, 12, 29, 9, 16, tzinfo=IST),
+            )
+            st = pe.get_state()
+            self.assertEqual(st["summary"]["open_positions"], 0)
+            self.assertEqual(st["trades"][0]["exit_reason"], "Missed 15:15 (Overnight)")
+            self.assertTrue(any(ev["event_type"] == "OVERNIGHT" for ev in st["events"]))
+
     def test_config_exposes_app_host(self) -> None:
         from app.config import get_settings
         cfg = get_settings()

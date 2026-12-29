@@ -150,6 +150,7 @@ class PaperTradingEngine:
         self.db_mode = "simulation" if str(db_mode).lower() == "simulation" else "live"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._last_step_ts: float = 0.0
+        self._last_stale_log_ts: float = 0.0
         self._init_db()
 
     @contextmanager
@@ -591,7 +592,8 @@ class PaperTradingEngine:
         if mode != self.db_mode:
             return
         market_open = bool(feed.get("market_open", False))
-        allow_auto_entries = market_open if mode == "live" else True
+        feed_stale = bool(mode == "live" and feed.get("feed_stale", False))
+        allow_auto_entries = (market_open and not feed_stale) if mode == "live" else True
         now_hm = (now_dt.hour, now_dt.minute)
         quotes_eq: Dict[str, float] = feed.get("stock_ltps") or {}
         quotes_opt: Dict[str, Dict[str, Any]] = feed.get("stock_options") or {}
@@ -606,6 +608,14 @@ class PaperTradingEngine:
                 for r in con.execute("SELECT * FROM paper_accounts").fetchall()
             }
 
+            if feed_stale and market_open and (now_t - self._last_stale_log_ts) >= 60.0:
+                self._last_stale_log_ts = now_t
+                age = float(feed.get("feed_age_sec", 0.0) or 0.0)
+                self._log_event(
+                    con, "nifty_signal", "STALE_FEED",
+                    f"Live WebSocket feed stale ({age:.0f}s without ticks) — Auto-Bot entries & SL/Tgt checks paused.",
+                )
+
             # 1. Update live LTP on all open positions & check auto-exit rules
             open_rows = con.execute("SELECT * FROM paper_positions").fetchall()
             for pos in open_rows:
@@ -613,7 +623,7 @@ class PaperTradingEngine:
                 if not acc:
                     continue
                 ltp = self._resolve_position_ltp(pos, nifty_spot, nifty_opts, quotes_eq, quotes_opt)
-                if ltp and ltp > 0:
+                if ltp and ltp > 0 and not feed_stale:
                     con.execute("UPDATE paper_positions SET current_ltp = ? WHERE id = ?", (round(ltp, 2), pos["id"]))
                 else:
                     ltp = float(pos["current_ltp"] or pos["entry_price"])
@@ -667,15 +677,21 @@ class PaperTradingEngine:
                                 )
                                 pos = con.execute("SELECT * FROM paper_positions WHERE id = ?", (pos["id"],)).fetchone()
 
-                # Check Auto Square-Off time & SL / Target (index-spot levels for Nifty backtest-matched strategies!)
+                # Check Auto Square-Off time & SL / Target (skip SL/Target/TSL on stale frozen ticks)
                 sq_h, sq_m = _parse_hhmm(acc["auto_square_off_time"], (15, 15))
                 is_past_day = str(pos["trade_date"]) < trade_date
-                is_sq_time = (now_dt.hour, now_dt.minute) >= (sq_h, sq_m) and market_open
+                is_sq_time = (now_dt.hour, now_dt.minute) >= (sq_h, sq_m) and market_open and not feed_stale
                 exit_reason = ""
                 if is_past_day:
-                    exit_reason = "EOD Auto Sq-Off"
+                    exit_reason = "Missed 15:15 (Overnight)"
+                    self._log_event(
+                        con, pos["account_id"], "OVERNIGHT",
+                        f"{pos['instrument']} carried from {pos['trade_date']} (app closed at 15:15); closed at next available price.",
+                    )
                 elif is_sq_time:
                     exit_reason = f"{acc['auto_square_off_time']} Auto Sq-Off"
+                elif feed_stale:
+                    exit_reason = ""
                 elif track_by_spot:
                     if pos_sp_dir == "LONG":
                         if nifty_spot <= pos_sl_spot:
