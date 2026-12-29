@@ -512,7 +512,7 @@ class PaperTradingEngine:
                 return None
             capital_used = round(entry_price * qty, 2)
 
-        entry_charges = _calc_order_charges(capital_used, instrument_type, include_charges)
+        entry_charges = round(_calc_order_charges(capital_used, instrument_type, include_charges), 2)
         needed = round(capital_used + entry_charges, 2)
         if needed > cash_avail:
             self._log_event(
@@ -743,7 +743,7 @@ class PaperTradingEngine:
                     sig_status = str(sig.get("outcome") or sig.get("status") or "OPEN").upper()
                     sig_ts = int(sig.get("entry_time") or sig.get("time") or 0)
                     sig_dt_iso = datetime.fromtimestamp(sig_ts, tz=IST).date().isoformat() if sig_ts > 0 else trade_date
-                    sig_fresh_ok = True if mode == "simulation" else (sig_ts > 0 and (now_dt.timestamp() - sig_ts) <= 360.0)
+                    sig_fresh_ok = True if mode == "simulation" else (sig_ts > 0 and (now_dt.timestamp() - sig_ts) <= 420.0)
                     if not (
                         sig_fresh_ok
                         and sig_side in ("LONG", "SHORT")
@@ -981,19 +981,31 @@ class PaperTradingEngine:
 
         pos_by_acc: Dict[str, List[Dict[str, Any]]] = {aid: [] for aid in _ACCOUNT_ORDER}
         positions_out: List[Dict[str, Any]] = []
+        meta_nifty_ltp = float((feed_meta or {}).get("nifty_ltp") or 0.0)
         for r in pos_rows:
             d = dict(r)
             unreal = _calc_unrealized(d["direction"], float(d["entry_price"]), float(d["current_ltp"]), int(d["qty"]))
             d["unrealized_gross"] = unreal
             d["unrealized_net"] = round(unreal - float(d["entry_charges"] or 0.0), 2)
-            # Progress between SL (0%) and Target (100%)
-            sl_p, tgt_p, cur_p = float(d["sl_price"]), float(d["target_price"]), float(d["current_ltp"])
-            if d["direction"] == "SELL":
-                span = sl_p - tgt_p
-                d["progress_pct"] = round(max(0.0, min(100.0, ((sl_p - cur_p) / span) * 100.0)), 1) if span > 0 else 50.0
+            # Progress between SL (0%) and Target (100%) — use Nifty spot levels for spot-tracked Nifty trades!
+            sl_sp = float(d.get("sl_spot") or 0.0)
+            tgt_sp = float(d.get("target_spot") or 0.0)
+            sp_dir = str(d.get("spot_dir") or "")
+            if sl_sp > 0 and tgt_sp > 0 and meta_nifty_ltp > 0 and d.get("symbol") in ("NIFTY", "NIFTY 50"):
+                if sp_dir == "SHORT":
+                    span = sl_sp - tgt_sp
+                    d["progress_pct"] = round(max(0.0, min(100.0, ((sl_sp - meta_nifty_ltp) / span) * 100.0)), 1) if span > 0 else 50.0
+                else:
+                    span = tgt_sp - sl_sp
+                    d["progress_pct"] = round(max(0.0, min(100.0, ((meta_nifty_ltp - sl_sp) / span) * 100.0)), 1) if span > 0 else 50.0
             else:
-                span = tgt_p - sl_p
-                d["progress_pct"] = round(max(0.0, min(100.0, ((cur_p - sl_p) / span) * 100.0)), 1) if span > 0 else 50.0
+                sl_p, tgt_p, cur_p = float(d["sl_price"]), float(d["target_price"]), float(d["current_ltp"])
+                if d["direction"] == "SELL":
+                    span = sl_p - tgt_p
+                    d["progress_pct"] = round(max(0.0, min(100.0, ((sl_p - cur_p) / span) * 100.0)), 1) if span > 0 else 50.0
+                else:
+                    span = tgt_p - sl_p
+                    d["progress_pct"] = round(max(0.0, min(100.0, ((cur_p - sl_p) / span) * 100.0)), 1) if span > 0 else 50.0
             positions_out.append(d)
             pos_by_acc.setdefault(d["account_id"], []).append(d)
 

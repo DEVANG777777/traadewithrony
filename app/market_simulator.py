@@ -412,8 +412,24 @@ class MarketSimulator:
     ) -> Dict:
         """Return a complete UI snapshot payload with custom timeframes, candle types, and indicators."""
         with self._lock:
-            term_norm = "1" if str(terminal) == "1" else ("2" if str(terminal) == "2" else "all")
+            t_str = str(terminal)
+            term_norm = "3" if t_str == "3" else ("1" if t_str == "1" else ("2" if t_str == "2" else "all"))
             need_t1 = term_norm in ("1", "all")
+            idx_hdr_fast = [
+                {k: v for k, v in self.indices_quote["NIFTY 50"].items() if k != "anchor"},
+                {k: v for k, v in self.indices_quote["BANK NIFTY"].items() if k != "anchor"},
+                {k: v for k, v in self.indices_quote["SENSEX"].items() if k != "anchor"},
+            ]
+            if term_norm == "3":
+                return {
+                    "timestamp": int(time.time()),
+                    "mode": "simulation",
+                    "mode_label": "LIVE 1s SIMULATION",
+                    "terminal": "3",
+                    "indices_header": idx_hdr_fast,
+                    "status_message": "Simulation mode active",
+                    "stale_ws": False,
+                }
             n_tf = normalize_timeframe(nifty_tf)
             n_ct = normalize_candle_type(nifty_candle_type)
             no_tf = normalize_timeframe(nifty_opt_tf)

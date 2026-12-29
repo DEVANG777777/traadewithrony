@@ -1336,13 +1336,13 @@
     if (typeof idxDropdown !== "undefined" && idxDropdown) idxDropdown.classList.add("hidden");
 
     applyTerminalDom(nextTerm);
+    pushSelection(true);
     if (nextTerm === "3") return;
 
     const visibleCtrls = nextTerm === "1" ? [niftyCtrl, niftyOptCtrl] : [spotCtrl, optCtrl];
     visibleCtrls.forEach((c) => {
       c.lastKey = "";
     });
-    pushSelection(true);
 
     setTimeout(() => {
       visibleCtrls.forEach((c) => {
@@ -2135,7 +2135,7 @@
 
   function buildQueryParams() {
     return new URLSearchParams({
-      terminal: state.terminal === "3" ? "1" : state.terminal,
+      terminal: state.terminal,
       index: state.index,
       symbol: state.symbol,
       side: state.side,

@@ -7,6 +7,10 @@
   let _lastState = null;
   let _filterAcc = "all";
   let _editingAccId = null;
+  let _sigAccounts = "";
+  let _sigPositions = "";
+  let _sigTrades = "";
+  let _sigEvents = "";
 
   const fmtINR = (val) =>
     Number(val || 0).toLocaleString("en-IN", {
@@ -145,8 +149,16 @@
   function renderAccounts(data) {
     const grid = document.getElementById("paper-accounts-grid");
     if (!grid) return;
-    grid.innerHTML = "";
     const accounts = data.accounts || [];
+    const sig = JSON.stringify([_filterAcc, accounts.map((a) => [
+      a.account_id, a.enabled, a.trade_mode, a.option_lots, a.spot_sl_pct, a.spot_target_pct,
+      a.entry_cutoff_time, a.trailing_sl, a.kill_switched_today, a.total_pnl,
+      a.cash_balance, a.invested, a.unrealized_pnl, a.realized_pnl, a.win_rate,
+      a.wins, a.closed_count, a.max_drawdown, a.total_charges,
+    ])]);
+    if (sig === _sigAccounts) return;
+    _sigAccounts = sig;
+    grid.innerHTML = "";
     accounts.forEach((acc) => {
       const col = el("div", "col-12 col-lg-4 d-flex");
       const totP = Number(acc.total_pnl || 0);
@@ -278,6 +290,12 @@
     const accMap = accountShortMap(data);
     const rows = (data.positions || []).filter((p) => _filterAcc === "all" || p.account_id === _filterAcc);
     if (cntEl) cntEl.textContent = String(rows.length);
+    const sig = JSON.stringify([_filterAcc, rows.map((p) => [
+      p.id, p.current_ltp, p.sl_spot, p.target_spot, p.sl_price, p.target_price,
+      p.progress_pct, p.unrealized_gross, p.unrealized_net,
+    ])]);
+    if (sig === _sigPositions) return;
+    _sigPositions = sig;
     tbody.innerHTML = "";
     if (rows.length === 0) {
       const tr = el("tr");
@@ -358,6 +376,9 @@
       b.classList.toggle("active", b.dataset.acc === _filterAcc);
     });
 
+    const sig = JSON.stringify([_filterAcc, rows.length, rows[0] ? rows[0].id : 0, rows[0] ? rows[0].net_pnl : 0]);
+    if (sig === _sigTrades) return;
+    _sigTrades = sig;
     tbody.innerHTML = "";
     if (rows.length === 0) {
       const tr = el("tr");
@@ -402,8 +423,11 @@
     const list = document.getElementById("paper-events-list");
     if (!list) return;
     const accMap = accountShortMap(data);
-    list.innerHTML = "";
     const evs = data.events || [];
+    const sig = JSON.stringify([evs.length, evs[0] ? evs[0].id : 0, evs[0] ? evs[0].ts : "", evs[0] ? evs[0].message : ""]);
+    if (sig === _sigEvents) return;
+    _sigEvents = sig;
+    list.innerHTML = "";
     if (evs.length === 0) {
       list.appendChild(el("div", "paper-empty-sm", "No Auto-Bot activity logged yet."));
       return;
@@ -428,7 +452,7 @@
   }
 
   async function refresh() {
-    if (!_active || _inFlight) return;
+    if (!_active || _inFlight || document.hidden) return;
     _inFlight = true;
     try {
       const data = await apiJson("/api/paper/state");
@@ -551,6 +575,9 @@
   }
 
   wireStaticControls();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && _active) refresh();
+  });
 
   window.TWRPaper = {
     setActive(isActive) {

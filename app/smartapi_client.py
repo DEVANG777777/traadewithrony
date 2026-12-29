@@ -217,6 +217,7 @@ class SmartAPILiveClient:
         self._last_rest_ts: float = 0.0
         self._rate_limit_until: float = 0.0
         self._chart_priority_until: float = 0.0
+        self._last_t2_view_ts: float = 0.0
         self._active_symbol: str = "RELIANCE"
         self._active_side: str = "gainer"
         self._prev_day_baselines: Dict[str, Dict] = {}
@@ -338,6 +339,7 @@ class SmartAPILiveClient:
             feed_token = sc.getfeedToken()
             self.smart_api = sc
             self._rate_limit_until = 0.0
+            self._candle_fail_ts.clear()
 
             old_sws = self.sws
             sws = SmartWebSocketV2(
@@ -1125,7 +1127,7 @@ class SmartAPILiveClient:
                 return []
             if is_chart and now_locked < self._rate_limit_until:
                 return []
-            min_gap = 0.34 if fast_scan else 0.36
+            min_gap = 0.42 if fast_scan else 0.46
             wait_gap = min_gap - (now_locked - self._last_rest_ts)
             if wait_gap > 0:
                 time.sleep(wait_gap)
@@ -1316,6 +1318,10 @@ class SmartAPILiveClient:
             if not next_item:
                 if self._strategy_dirty_count > 0:
                     self._save_strategy_cache()
+                # Skip T2 option candle prefetching when nobody has viewed Terminal 2 recently
+                if (time.time() - self._last_t2_view_ts) > 60.0:
+                    self._stop_event.wait(2.0)
+                    continue
                 # When 9:15 scanner is caught up, prefetch ATM Option candles for ★/★★ & Top 15 rows
                 pref = None
                 with self._lock:
@@ -1698,7 +1704,7 @@ class SmartAPILiveClient:
             now_locked = time.time()
             if now_locked < self._rate_limit_until or now_locked < self._chart_priority_until:
                 return {}
-            wait_gap = 0.48 - (now_locked - self._last_rest_ts)
+            wait_gap = 0.55 - (now_locked - self._last_rest_ts)
             if wait_gap > 0:
                 time.sleep(wait_gap)
             self._last_rest_ts = time.time()
@@ -1741,12 +1747,15 @@ class SmartAPILiveClient:
         last_exp = ""
         while not self._stop_event.is_set():
             now = time.time()
+            now_ist = datetime.now(IST)
+            market_open = _is_nse_market_open(now_ist)
+            # ALWAYS evaluate live Nifty 5m & 15m PDH/PDL bot signals from RAM even during REST rate-limit backoff
+            if market_open:
+                self._refresh_nifty_signal_bg()
             if now < self._chart_priority_until or now < self._rate_limit_until:
                 self._stop_event.wait(0.6)
                 continue
 
-            now_ist = datetime.now(IST)
-            market_open = _is_nse_market_open(now_ist)
             ttl = 180.0 if market_open else 43200.0
             with self._lock:
                 # Continuously capture live 1m 3-OTM NIFTY OI & keep moving strikes subscribed even when on Terminal 2
@@ -1774,9 +1783,6 @@ class SmartAPILiveClient:
                                 next_pair = (int(st), ot)
                                 next_tok = str(row["token"])
                                 break
-
-            if market_open:
-                self._refresh_nifty_signal_bg()
 
             if not next_pair or not next_tok:
                 if dirty_count > 0 and last_exp:
@@ -2221,9 +2227,28 @@ class SmartAPILiveClient:
         nifty_view_dir: str = "auto",
         nifty_view_target: float = 0.0,
     ) -> Dict:
-        term_norm = "1" if str(terminal) == "1" else ("2" if str(terminal) == "2" else "all")
+        t_str = str(terminal)
+        term_norm = "3" if t_str == "3" else ("1" if t_str == "1" else ("2" if t_str == "2" else "all"))
         need_t1 = term_norm in ("1", "all")
         need_t2 = term_norm in ("2", "all")
+        if need_t2:
+            self._last_t2_view_ts = time.time()
+        if term_norm == "3":
+            with self._lock:
+                idx_hdr_fast = []
+                for name in ("NIFTY 50", "BANK NIFTY", "SENSEX"):
+                    q = self.quotes.get(INDEX_TOKENS[name]["token"], {"ltp": 0.0, "change": 0.0, "pct": 0.0})
+                    idx_hdr_fast.append({"symbol": name, "ltp": q["ltp"], "change": q["change"], "pct": q["pct"]})
+                stale_ws = not self.connected
+            return {
+                "timestamp": int(time.time()),
+                "mode": "live",
+                "mode_label": "ANGEL ONE SMARTAPI LIVE",
+                "terminal": "3",
+                "indices_header": idx_hdr_fast,
+                "status_message": self.status_message,
+                "stale_ws": stale_ws,
+            }
         n_tf = normalize_timeframe(nifty_tf)
         n_ct = normalize_candle_type(nifty_candle_type)
         no_tf = normalize_timeframe(nifty_opt_tf)

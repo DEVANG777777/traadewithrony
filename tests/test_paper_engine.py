@@ -392,9 +392,9 @@ class PaperEngineFocusedNiftyTests(unittest.TestCase):
             )
             st = pe.get_state()
             acc = [a for a in st["accounts"] if a["account_id"] == "nifty_pdh_50"][0]
-            pos = st["positions"][0]
+            pos = [p for p in st["positions"] if p["account_id"] == "nifty_pdh_50"][0]
             expected_equity = round(100000.0 - pos["entry_charges"], 2)
-            self.assertAlmostEqual(acc["equity"], expected_equity, delta=0.02)
+            self.assertEqual(acc["equity"], expected_equity)
 
     def test_stats_computed_over_all_trades_beyond_200(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -437,6 +437,42 @@ class PaperEngineFocusedNiftyTests(unittest.TestCase):
             self.assertEqual(acc["spot_sl_pct"], 85.0)
             self.assertEqual(acc["spot_target_pct"], 170.0)
             self.assertTrue(acc["trailing_sl"])
+
+    def test_spot_tracked_progress_pct_and_terminal3_fast_snapshot(self) -> None:
+        from app.market_simulator import MarketSimulator
+        with tempfile.TemporaryDirectory() as td:
+            pe = PaperTradingEngine(Path(td) / "live.db", db_mode="live")
+            t0 = datetime(2026, 12, 28, 10, 0, tzinfo=IST)
+            pe.step(
+                {
+                    "mode": "live",
+                    "market_open": True,
+                    "nifty_ltp": 25700.0,
+                    "nifty_options": _nifty_opts(150.0),
+                    "nifty_pdh_signal": {
+                        "side": "LONG",
+                        "outcome": "ACTIVE",
+                        "entry_time": int(t0.timestamp()),
+                        "entry": 25700.0,
+                        "sl": 25650.0,
+                        "target": 25800.0,
+                    },
+                },
+                now_override=t0,
+            )
+            st_mid = pe.get_state(feed_meta={"nifty_ltp": 25725.0})
+            pos_50 = [p for p in st_mid["positions"] if p["account_id"] == "nifty_pdh_50"][0]
+            self.assertEqual(pos_50["progress_pct"], 50.0)
+            st_hi = pe.get_state(feed_meta={"nifty_ltp": 25800.0})
+            pos_100 = [p for p in st_hi["positions"] if p["account_id"] == "nifty_pdh_50"][0]
+            self.assertEqual(pos_100["progress_pct"], 100.0)
+
+        sim = MarketSimulator()
+        snap3 = sim.get_snapshot(terminal="3")
+        self.assertEqual(snap3["terminal"], "3")
+        self.assertIn("indices_header", snap3)
+        self.assertNotIn("nifty_index", snap3)
+        self.assertNotIn("gainers", snap3)
 
     def test_config_exposes_app_host(self) -> None:
         from app.config import get_settings

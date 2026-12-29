@@ -254,6 +254,7 @@ async def paper_state(mode: str | None = None) -> Dict:
     meta = {
         "mode": feed.get("mode", engine.active_mode),
         "market_open": bool(feed.get("market_open", False)),
+        "nifty_ltp": float(feed.get("nifty_ltp") or 0.0),
         "stock_match_count": len(feed.get("stock_matches") or []),
         "dstar_match_count": sum(1 for m in (feed.get("stock_matches") or []) if int(m.get("stars") or 0) >= 2),
         "has_nifty_signal": bool(feed.get("nifty_signal")),
@@ -392,7 +393,7 @@ async def websocket_live(ws: WebSocket) -> None:
         return [x.strip() for x in raw.split(",") if x.strip()]
 
     term_init = qp.get("terminal", "1")
-    if term_init not in ("1", "2", "all"):
+    if term_init not in ("1", "2", "3", "all"):
         term_init = "1"
     try:
         view_tgt_init = max(0.0, float(qp.get("nifty_view_target", "0") or 0.0))
